@@ -10,17 +10,21 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import dex_progress
 from .balance import ItemKind
+from .battle_routes import BattleService, battle_router
 from .config import SETTINGS
-from .runtime import AppRuntime
+from .runtime import ITEM_LABELS, AppRuntime
 from .schemas import (
     ActionResult,
     ActivityViewRequest,
     AgentAccepted,
     AgentEventRequest,
+    BurnIncenseRequest,
     BuyEggRequest,
     BuyItemRequest,
     DifficultyRequest,
+    HatchRegionRequest,
     LanguageRequest,
     LimitDisplayRequest,
     PokemonDetailView,
@@ -49,6 +53,7 @@ logging.basicConfig(
 log = logging.getLogger("poketokenbar")
 
 runtime = AppRuntime(SETTINGS)
+battle = BattleService(runtime)
 
 
 @asynccontextmanager
@@ -59,6 +64,7 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        await battle.close()
         await runtime.stop()
 
 
@@ -153,10 +159,9 @@ async def buy_item(body: BuyItemRequest) -> ActionResult:
         runtime.companion.buy_item(kind, body.count)
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
-    labels = {"rareCandy": "Rare Candy", "mint": "Mint", "shinyCharm": "Shiny Charm"}
     if body.count == 1:
-        return ActionResult(ok=True, message=f"Bought a {labels[kind.value]}")
-    return ActionResult(ok=True, message=f"Bought {labels[kind.value]} ×{body.count}")
+        return ActionResult(ok=True, message=f"Bought a {ITEM_LABELS[kind]}")
+    return ActionResult(ok=True, message=f"Bought {ITEM_LABELS[kind]} ×{body.count}")
 
 
 @app.post("/api/shop/egg", response_model=ActionResult)
@@ -190,6 +195,19 @@ async def use_mint() -> ActionResult:
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from None
     return ActionResult(ok=True, message=f"Nature is now {nature}")
+
+
+@app.post("/api/bag/incense", response_model=ActionResult)
+async def burn_incense(body: BurnIncenseRequest) -> ActionResult:
+    try:
+        kind = ItemKind(body.kind)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"unknown item: {body.kind}") from None
+    try:
+        message = runtime.companion.burn_incense(kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return ActionResult(ok=True, message=message)
 
 
 @app.post("/api/settings/language", response_model=ActionResult)
@@ -248,6 +266,24 @@ async def set_growth_in_title(body: ToggleRequest) -> ActionResult:
 @app.post("/api/settings/back-view", response_model=ActionResult)
 async def set_back_view(body: ToggleRequest) -> ActionResult:
     runtime.prefs.prefs.always_faces_back = body.enabled
+    runtime.prefs.save()
+    return ActionResult(ok=True, message=None)
+
+
+@app.post("/api/settings/hatch-region", response_model=ActionResult)
+async def set_hatch_region(body: HatchRegionRequest) -> ActionResult:
+    if dex_progress.region_by_key(body.region) is None:
+        raise HTTPException(status_code=400, detail=f"unknown region: {body.region}")
+    try:
+        runtime.companion.set_hatch_region(body.region, body.enabled)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return ActionResult(ok=True, message=None)
+
+
+@app.post("/api/settings/celebration-sounds", response_model=ActionResult)
+async def set_celebration_sounds(body: ToggleRequest) -> ActionResult:
+    runtime.prefs.prefs.celebration_sounds = body.enabled
     runtime.prefs.save()
     return ActionResult(ok=True, message=None)
 
@@ -398,6 +434,9 @@ async def item_sprite(name: str) -> Response:
         media_type=media_type,
         headers={"Cache-Control": "public, max-age=604800"},
     )
+
+
+app.include_router(battle_router(battle))
 
 
 if SETTINGS.static_dir is not None:

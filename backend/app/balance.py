@@ -113,14 +113,41 @@ class ItemKind(str, Enum):
     RARE_CANDY = "rareCandy"
     MINT = "mint"
     SHINY_CHARM = "shinyCharm"
+    # One kind per region, so the value stays the inventory key.
+    KANTO_INCENSE = "kantoIncense"
+    JOHTO_INCENSE = "johtoIncense"
+    HOENN_INCENSE = "hoennIncense"
+    SINNOH_INCENSE = "sinnohIncense"
+    UNOVA_INCENSE = "unovaIncense"
+
+    @property
+    def incense_region(self) -> str | None:
+        """The region key a Regional Incense biases the next hatch toward."""
+        return _INCENSE_REGIONS.get(self.value)
+
+    @staticmethod
+    def incense(region: str) -> ItemKind | None:
+        return next((k for k in ItemKind if k.incense_region == region), None)
 
     @property
     def sprite_name(self) -> str | None:
         # PokéAPI has no mint sprite (gen-8 item) — the UI falls back to the emoji.
-        return {"rareCandy": "rare-candy", "mint": None, "shinyCharm": "shiny-charm"}[self.value]
+        # Incenses borrow canon art only; the canon names are never shown.
+        return {
+            "rareCandy": "rare-candy",
+            "mint": None,
+            "shinyCharm": "shiny-charm",
+            "kantoIncense": "full-incense",
+            "johtoIncense": "luck-incense",
+            "hoennIncense": "wave-incense",
+            "sinnohIncense": "pure-incense",
+            "unovaIncense": "rock-incense",
+        }[self.value]
 
     @property
     def emoji(self) -> str:
+        if self.incense_region is not None:
+            return "🪔"
         return {"rareCandy": "🍬", "mint": "🌿", "shinyCharm": "✨"}[self.value]
 
     @property
@@ -130,11 +157,23 @@ class ItemKind(str, Enum):
 
     @property
     def shop_price(self) -> int:
+        if self.incense_region is not None:
+            return INCENSE_PRICE
         return {
             "rareCandy": RARE_CANDY_PRICE,
             "mint": MINT_PRICE,
             "shinyCharm": SHINY_CHARM_PRICE,
         }[self.value]
+
+
+_INCENSE_REGIONS = {
+    "kantoIncense": "kanto",
+    "johtoIncense": "johto",
+    "hoennIncense": "hoenn",
+    "sinnohIncense": "sinnoh",
+    "unovaIncense": "unova",
+}
+INCENSE_REGIONS = tuple(_INCENSE_REGIONS.values())
 
 
 # Rare candy: XP injected into the active Pokémon. Smaller than the cheapest first
@@ -168,6 +207,39 @@ def fresh_egg_price(tier: Rarity | None) -> int:
     return _FRESH_EGG_TIER_PRICE[tier]
 
 
+# Regional Incense: priced like a plain egg. Rerolling plain eggs until a region comes up
+# costs 3.98 (Unova) to 7.93 (Sinnoh) eggs on average; incense plus egg lands 80% of the
+# time, so 2.5B expected: cheaper for every region, never trivially so.
+INCENSE_PRICE = 1_000_000_000
+# A fixed share, not a multiplier, so it means the same for every region and egg grade.
+INCENSE_IN_REGION_SHARE_PERCENT = 80
+
+
+def incense_weights(weights: list[int], in_region: list[bool]) -> list[int] | None:
+    """Rescale so in-region candidates hold exactly the incense share of the total.
+
+    Ratios inside each group are kept, so capture rate, the collected half and the egg
+    tier still decide the species. None when no candidate is in the region.
+    """
+    in_total = sum(w for w, inside in zip(weights, in_region, strict=True) if inside)
+    out_total = sum(w for w, inside in zip(weights, in_region, strict=True) if not inside)
+    if in_total <= 0:
+        return None
+    if out_total <= 0:
+        return list(weights)
+    in_scale = INCENSE_IN_REGION_SHARE_PERCENT * out_total
+    out_scale = (100 - INCENSE_IN_REGION_SHARE_PERCENT) * in_total
+    return [
+        w * (in_scale if inside else out_scale)
+        for w, inside in zip(weights, in_region, strict=True)
+    ]
+
+
+# After this many hatches in a row from lines already graduated, the next egg is drawn
+# only from lines not graduated yet (still capture-rate weighted), when one is left.
+REPEAT_HATCH_PITY_THRESHOLD = 5
+
+
 # Shiny odds. The charm lowers the denominator (1/64 -> 1/48, about +33%).
 SHINY_DENOMINATOR = 64
 SHINY_DENOMINATOR_WITH_CHARM = 48
@@ -175,6 +247,13 @@ SHINY_DENOMINATOR_WITH_CHARM = 48
 
 def shiny_denominator(charm_owned: bool) -> int:
     return SHINY_DENOMINATOR_WITH_CHARM if charm_owned else SHINY_DENOMINATOR
+
+
+# Odds of a factor form (Gigantamax) at hatch. Like `collection_weight`, the chance is
+# doubled while the line's factor is missing from the collection.
+FACTOR_FORM_DENOMINATOR = 8
+FACTOR_FORM_DENOMINATOR_COLLECTED = 16
+
 # A hatched companion turns its back after this long without token usage.
 SULK_AFTER_IDLE = 3 * 3600
 
@@ -184,6 +263,8 @@ DITTO_SPECIES_ID = 132
 
 # PokéAPI only ships animated Gen-V sprites up to national dex #649.
 ANIMATED_SPECIES_MAX = 649
+# Gen 1–9; species past the animated range use static sprites.
+SUPPORTED_SPECIES_MAX = 1025
 
 NATURES = [
     "hardy", "lonely", "brave", "adamant", "naughty",

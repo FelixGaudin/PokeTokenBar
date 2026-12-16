@@ -217,6 +217,33 @@
   color: var(--text-faint);
 }
 
+.shopItem__picker {
+  display: block;
+  margin-top: 4px;
+}
+
+/* ---------------------------------------------------------- hatch generations */
+
+.hatchRegions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 12px;
+}
+
+.hatchRegions__item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hatchRegions__item input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
 /* ---------------------------------------------------------------- snapshots */
 
 .snapshots {

@@ -101,6 +101,8 @@ export function Settings({
   onTrendWindow,
   onGrowthInTitle,
   onBackView,
+  onHatchRegion,
+  onCelebrationSounds,
   onImported,
   notify,
 }: {
@@ -112,12 +114,15 @@ export function Settings({
   onTrendWindow: (window: TrendWindow) => void;
   onGrowthInTitle: (enabled: boolean) => void;
   onBackView: (enabled: boolean) => void;
+  onHatchRegion: (region: string, enabled: boolean) => void;
+  onCelebrationSounds: (enabled: boolean) => void;
   onImported: () => void;
   notify: (message: string, tone?: "ok" | "error") => void;
 }) {
   const fileInput = useRef<HTMLInputElement>(null);
   const [importing, setImporting] = useState(false);
   const { meta } = state;
+  const selectedRegions = meta.hatch_regions.filter((r) => r.selected).length;
   const lo = meta.difficulty_min;
   const hi = meta.difficulty_max;
   const [draft, setDraft] = useState({ growth: meta.growth_difficulty, shop: meta.shop_difficulty });
@@ -252,6 +257,27 @@ export function Settings({
         </p>
       </Panel>
 
+      <Panel title="Hatch generations">
+        <div className="hatchRegions">
+          {meta.hatch_regions.map((r) => (
+            <label key={r.key} className="hatchRegions__item">
+              <input
+                type="checkbox"
+                checked={r.selected}
+                // The last selected generation stays on: eggs need somewhere to come from.
+                disabled={busy || (r.selected && selectedRegions === 1)}
+                onChange={(e) => onHatchRegion(r.key, e.target.checked)}
+              />
+              {r.generation} · {r.name}
+            </label>
+          ))}
+        </div>
+        <p className="note">
+          Only Pokémon from the selected generations hatch. Gen 6 and later use still
+          sprites, and turning one on also unlocks its evolutions and Pokédex section.
+        </p>
+      </Panel>
+
       <Panel title="Difficulty">
         <div className="difficulty">
           <DifficultyRow
@@ -333,6 +359,21 @@ export function Settings({
             <span className="toggleRow__hint">
               Always shows its back on the Home card and the floating pet. It also turns
               around on its own after three hours without usage.
+            </span>
+          </span>
+        </label>
+        <label className="toggleRow">
+          <input
+            type="checkbox"
+            checked={meta.celebration_sounds}
+            disabled={busy}
+            onChange={(e) => onCelebrationSounds(e.target.checked)}
+          />
+          <span className="toggleRow__text">
+            <span className="toggleRow__label">Sound effects for hatch / evolve / graduate</span>
+            <span className="toggleRow__hint">
+              Played with the sequences on the Home card, once you have clicked or typed on
+              the page (browsers keep it silent until then).
             </span>
           </span>
         </label>

@@ -41,15 +41,25 @@ from .agent import (
     ease_in_out,
     hearts_showing,
     is_showing_bubble,
-    latest_event,
     resolve_move,
     run_panel_origin,
     runs_to_cursor,
     should_bob,
-    should_pop_event,
 )
 from .bubble import GAP as BUBBLE_GAP
 from .bubble import Bubble, HeartBubble
+from .celebration import (
+    EGG,
+    CelebrationQueue,
+    Frame,
+    Item,
+    Look,
+    duration,
+    frame,
+    fresh_events,
+    item_of,
+    reveal_at,
+)
 from .client import ReconnectWatcher, SpriteKey, SpriteLoad, StateClient
 from .config import SIZES, Config, autostart_file
 from .petting import (
@@ -67,7 +77,7 @@ from .prayer import (
     particle_frame,
     prayer_hover_line,
 )
-from .sprite import NOMINAL, Sprite, alpha_region
+from .sprite import GROUND_MARGIN, NOMINAL, Sprite, alpha_region
 
 log = logging.getLogger(__name__)
 
@@ -201,10 +211,19 @@ class PetWindow(Gtk.Window):
         self._limits_alerted: set[str] = set()
         self._limit_alert: str | None = None
         self._limit_source: int | None = None
-        self._event_seen: int | None = None
+        self._seen_events: set[str] | None = None
         self._event_text: str | None = None
         self._event_source: int | None = None
-        self._first_state = True
+
+        # Celebrations: the waiting ones, the one playing (item, start, reduced motion),
+        # those past their reveal, and still frames of the looks they show.
+        self.celebrations = CelebrationQueue()
+        self._playing: tuple[Item, float, bool] | None = None
+        self._revealed: set[str] = set()
+        # Graduations queued behind a concealed item: their callout would name its result.
+        self._callout_at_end: set[str] = set()
+        self._looks: dict[Look, Sprite] = {}
+        self._look_loads: dict[Look, SpriteLoad] = {}
 
         # Coding agents: bob while working, run to the pointer when done.
         self.tracker = AgentActivityTracker()
@@ -382,10 +401,9 @@ class PetWindow(Gtk.Window):
         self.error = None
         self.state = state
         companion = state.get("companion", {})
-        self._sync_sprite(companion)
         self._check_limits(state)
         self._check_events(companion)
-        self._first_state = False
+        self._sync_sprite()
         self.area.queue_draw()
 
     def _on_error(self, message: str) -> None:
@@ -400,19 +418,29 @@ class PetWindow(Gtk.Window):
         """Known to be an egg. Before the first state nothing is known, so no prayer."""
         return self.state is not None and self._active() is None
 
-    def _sync_sprite(self, companion: dict[str, Any]) -> None:
-        active = companion.get("active")
-        if not active:
+    def _held_look(self) -> Look:
+        """The current look, held at the one before the next reveal while any wait."""
+        active = self._active()
+        current = (
+            Look(int(active["species_id"]), bool(active["is_shiny"]), _text(active.get("form")))
+            if active
+            else EGG
+        )
+        return self.celebrations.idle_look(current)
+
+    def _sync_sprite(self) -> None:
+        look = self._held_look()
+        if look.species_id is None:
             self._cancel_sprite_load()
             self.sprite = None
             self._sprite_key = None
             return
         key = SpriteKey(
-            species_id=int(active["species_id"]),
+            species_id=look.species_id,
             animated=bool(self.config.get("animated", True)),
-            shiny=bool(active["is_shiny"]),
-            form=active.get("form"),
-            back=bool(companion.get("faces_back")),
+            shiny=look.shiny,
+            form=look.form,
+            back=bool((self.state or {}).get("companion", {}).get("faces_back")),
         )
         if key == self._sprite_key:
             return
@@ -477,31 +505,109 @@ class PetWindow(Gtk.Window):
         return False
 
     def _check_events(self, companion: dict[str, Any]) -> None:
-        """Pop the callout for a hatch, evolution, graduation, Ditto reveal...
+        """Queue the celebrations, pop the callout for anything else.
 
         `companion.events` is never consumed by reading, so the pet and a browser tab
-        both see every event. Whatever is already there on the first poll is not news;
-        an event that arrives while a speech bubble or hearts show is dropped, not
-        queued.
+        both see every event. Whatever is already there on the first poll is not news.
+        A celebration's callout waits for its reveal; a graduation's pops at once unless
+        it would name the result of an earlier one, and a farewell has none.
         """
-        event = latest_event(companion.get("events"))
-        if event is None:
-            return
-        seq = event["seq"]
-        if self._first_state:
-            self._event_seen = seq
-            return
-        if seq == self._event_seen:
-            return
-        pop = should_pop_event(seq, self._event_seen, self._visible(), self._showing_bubble())
-        self._event_seen = seq
-        text = _text(event.get("text"))
-        if not pop or text is None:
+        self._seen_events, fresh = fresh_events(companion.get("events"), self._seen_events)
+        for event in fresh:
+            item = item_of(event)
+            if item is None:
+                self._pop_event(_text(event.get("text")))
+                continue
+            self._preload_looks(item)
+            spoils = self.celebrations.concealment() is not None
+            self.celebrations.feed(item)
+            if item.kind == "graduate" and spoils:
+                self._callout_at_end.add(item.key)
+            elif item.kind == "graduate":
+                self._pop_event(item.text)
+        if fresh:
+            self._sync_celebration()
+
+    def _pop_event(self, text: str | None) -> None:
+        """An event that arrives while a speech bubble or hearts show is dropped, not queued."""
+        if text is None or not self._visible() or self._showing_bubble():
             return
         self._event_text = text
         self._hop_until = time.monotonic() + HOP_DURATION
         self._event_source = self._restart(self._event_source, EVENT_POP_MS, self._event_expired)
         self._show_callout()
+
+    # ------------------------------------------------------------------ celebrations
+
+    def _watching(self) -> bool:
+        window = self.get_window()
+        blocked = Gdk.WindowState.WITHDRAWN | Gdk.WindowState.ICONIFIED
+        return self._visible() and window is not None and not window.get_state() & blocked
+
+    def _sync_celebration(self) -> None:
+        """Play the front item while the pet is on screen.
+
+        Hidden before its reveal, an item replays from the start; after it, the rest
+        is lost. One that left the queue unplayed (the cap, a farewell) stops.
+        """
+        watching = self._watching()
+        if self._playing is not None:
+            key = self._playing[0].key
+            gone = key not in self._revealed and not self.celebrations.has(key)
+            if gone or not watching:
+                self._playing = None
+                self._shape_key = None
+        front = self.celebrations.front
+        if self._playing is None and watching and front is not None:
+            self._playing = (front, time.monotonic(), not self._motion_allowed())
+            self._clear_shape()
+            self._start_fast_tick()
+        if self._playing is None and front is None:
+            for load in self._look_loads.values():
+                load.cancel()
+            self._look_loads.clear()
+            self._looks.clear()
+        self._sync_sprite()
+        self.area.queue_draw()
+
+    def _step_celebration(self, now: float) -> None:
+        if self._playing is None:
+            if self.celebrations.front is not None and self._watching():
+                self._sync_celebration()
+            return
+        item, start, reduce = self._playing
+        if now - start >= reveal_at(item, reduce) and item.key not in self._revealed:
+            self._revealed.add(item.key)
+            self.celebrations.remove(item.key)
+            if item.kind in ("hatch", "evolve", "ditto_reveal") or item.key in self._callout_at_end:
+                self._pop_event(item.text)
+        if now - start >= duration(item, reduce):
+            self._playing = None
+            self._shape_key = None
+            self._sync_celebration()
+
+    def _preload_looks(self, item: Item) -> None:
+        """Still frames of what a sequence shows, fetched while it waits."""
+        for look in (item.before, item.after):
+            if look.species_id is None or look in self._looks or look in self._look_loads:
+                continue
+            key = SpriteKey(look.species_id, False, look.shiny, look.form, False)
+            cached = self.client.cached_sprite(key)
+            if cached is not None:
+                self._install_look(look, cached)
+            else:
+                self._look_loads[look] = self.client.load_sprite(
+                    key, lambda data, look=look: self._install_look(look, data)
+                )
+
+    def _install_look(self, look: Look, data: bytes | None) -> None:
+        self._look_loads.pop(look, None)
+        if data is None:
+            return
+        try:
+            self._looks[look] = Sprite(data)
+        except (ValueError, GLib.Error) as exc:
+            log.warning("could not decode sprite %s: %s", look.species_id, exc)
 
     def _event_expired(self) -> bool:
         self._event_source = None
@@ -601,7 +707,16 @@ class PetWindow(Gtk.Window):
             source = active if active else companion.get("egg", {})
             percent = math.floor(float(source.get("progress") or 0.0) * 100)
 
-        if active:
+        hidden = self.celebrations.concealment()
+        if hidden is not None:
+            # No spoilers until the reveal plays.
+            if hidden.name is None:
+                lines.append("<b>About to hatch!</b>")
+            else:
+                rarity = RARITY_LABEL.get(hidden.rarity or "", hidden.rarity or "")
+                lines.append(f"<b>{esc(hidden.name)}</b>")
+                lines.append(f"<span size='small' foreground='#9aa3b2'>{esc(rarity)}</span>")
+        elif active:
             marks = " <span foreground='#ffd76e'>SHINY</span>" if active.get("is_shiny") else ""
             lines.append(f"<b>{esc(active['name'])}</b>{marks}")
             bits = [RARITY_LABEL.get(active.get("rarity", ""), str(active.get("rarity", "")))]
@@ -888,6 +1003,9 @@ class PetWindow(Gtk.Window):
 
     def _spawn_prayer(self) -> None:
         self.burst.spawn(time.monotonic(), random.random())
+        self._start_fast_tick()
+
+    def _start_fast_tick(self) -> None:
         if self._fast_source is None:
             self._fast_source = GLib.timeout_add(FAST_TICK_MS, self._fast_tick)
 
@@ -903,7 +1021,7 @@ class PetWindow(Gtk.Window):
         now = time.monotonic()
         self.burst.prune(now)
         self._tick()
-        if self.burst.active(now):
+        if self.burst.active(now) or self._playing is not None:
             return True
         self._fast_source = None
         return False
@@ -979,7 +1097,10 @@ class PetWindow(Gtk.Window):
         if self.show_bar:
             self._draw_bar(cr, alpha)
 
-        if self.sprite is not None:
+        if self._playing is not None:
+            item, start, reduce = self._playing
+            self._draw_celebration(cr, frame(item, time.monotonic() - start, reduce), alpha)
+        elif self.sprite is not None:
             pixbuf = self.sprite.scaled(self.size)
             x, y = Sprite.placement(pixbuf, self.size)
             cr.save()
@@ -994,7 +1115,7 @@ class PetWindow(Gtk.Window):
                 self.box_height if self.show_bar else 0, int(y - lift + pixbuf.get_height())
             )
             self._update_shape(pixbuf, x, y, behaviour)
-        elif self._active() is None:
+        elif self._held_look() == EGG:
             cr.save()
             self._squash(cr, self.size - 4 * self.scale - lift)
             self._draw_egg(cr, lift, alpha)
@@ -1165,13 +1286,15 @@ class PetWindow(Gtk.Window):
         cr.arc(cx, cy, radius, 0, 2 * math.pi)
         cr.fill()
 
-    def _draw_egg(self, cr, lift: int, alpha: float) -> None:
+    def _draw_egg(
+        self, cr, lift: int, alpha: float, rotation: float | None = None, white: float = 0.0
+    ) -> None:
         """Drawn rather than an emoji: no font dependency, and it can wobble properly."""
         scale = self.size / NOMINAL
         cr.save()
         base_x, base_y = self.size / 2, self.size - 4 * scale
         cr.translate(base_x, base_y - lift)
-        cr.rotate(self._egg_rotation)  # the idle rock, about the base
+        cr.rotate(self._egg_rotation if rotation is None else rotation)  # about the base
         rx, ry = 21 * scale, 27 * scale
         if self._egg_wobble:
             # A prayer's shake turns about the egg's centre, on top of the rock.
@@ -1192,6 +1315,107 @@ class PetWindow(Gtk.Window):
             cr.arc(dx * rx, dy * ry * 2, r * rx, 0, 2 * math.pi)
             cr.set_source_rgba(0.85, 0.72, 0.55, alpha * 0.85)
             cr.fill()
+        if white > 0:
+            # Heating up before it bursts.
+            cr.translate(0, -ry)
+            cr.scale(rx, ry)
+            cr.arc(0, 0, 1, 0, 2 * math.pi)
+            cr.set_source_rgba(1, 1, 1, alpha * min(1.0, white))
+            cr.fill()
+        cr.restore()
+
+    def _draw_celebration(self, cr, f: Frame, alpha: float) -> None:
+        """One moment of a sequence, inside the window: light, egg, Pokémon, ball, heart."""
+        size = self.size
+        if f.glow > 0:
+            cx, cy, radius = size / 2, size * 0.62, size * 0.48
+            gradient = cairo.RadialGradient(cx, cy, 0, cx, cy, radius)
+            gradient.add_color_stop_rgba(0.0, 1, 1, 1, min(1.0, f.glow))
+            gradient.add_color_stop_rgba(0.35, *f.tint, 0.8 * min(1.0, f.glow))
+            gradient.add_color_stop_rgba(1.0, *f.tint, 0.0)
+            cr.set_source(gradient)
+            cr.arc(cx, cy, radius, 0, 2 * math.pi)
+            cr.fill()
+        if f.egg > 0:
+            lift = round(f.egg_lift * size)
+            self._draw_egg(cr, lift, alpha * f.egg, math.radians(f.egg_tilt), f.egg_white)
+        sprite = self._looks.get(f.look) if f.look is not None else None
+        if sprite is not None and f.alpha > 0:
+            pixbuf = sprite.scaled(size)
+            x, y = Sprite.placement(pixbuf, size)
+            width, height = pixbuf.get_width(), pixbuf.get_height()
+            cr.save()
+            cr.translate(x + width / 2, y + height - f.lift * size)
+            flip = math.copysign(max(abs(f.flip), 0.08), f.flip)
+            cr.scale(max(f.scale, 0.01) * flip, max(f.scale, 0.01))
+            cr.translate(-width / 2, -height)
+            cr.push_group()
+            Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+            cr.get_source().set_filter(cairo.Filter.NEAREST)
+            cr.paint()
+            cr.set_operator(cairo.Operator.ATOP)
+            if f.white > 0:
+                cr.set_source_rgba(1, 1, 1, min(1.0, f.white))
+                cr.paint()
+            if f.red > 0:
+                cr.set_source_rgba(1.0, 0.16, 0.14, 0.75 * f.red)
+                cr.paint()
+            cr.pop_group_to_source()
+            cr.paint_with_alpha(alpha * f.alpha)
+            cr.restore()
+        if f.ball is not None and f.ball.alpha > 0:
+            self._draw_ball(cr, f.ball.lift, f.ball.open, f.ball.tilt, f.ball.button, f.ball.alpha)
+        if 0 < f.heart < 1:
+            fade = 1.0 if f.heart < 0.75 else 1 - (f.heart - 0.75) / 0.25
+            self._draw_heart(cr, size * 0.64, size * (0.3 - 0.15 * f.heart), size * 0.06, fade)
+
+    def _draw_ball(
+        self, cr, lift: float, opened: float, tilt: float, button: float, alpha: float
+    ) -> None:
+        size = self.size
+        r = size * 0.13
+        ground = size - GROUND_MARGIN * size / NOMINAL
+        cr.save()
+        cr.translate(size / 2, ground - lift * size)
+        cr.rotate(math.radians(tilt))  # about its bottom
+        cr.translate(0, -r)
+        cr.push_group()
+        line = max(1.0, r * 0.14)
+        cr.set_line_width(line)
+        cr.arc(0, 0, r, 0, math.pi)
+        cr.set_source_rgb(0.96, 0.96, 0.96)
+        cr.fill_preserve()
+        cr.set_source_rgb(0.09, 0.09, 0.09)
+        cr.stroke()
+        cr.save()
+        cr.translate(0, -opened * r * 0.9)  # the lid lifts as it opens
+        cr.arc(0, 0, r, math.pi, 2 * math.pi)
+        cr.close_path()
+        cr.set_source_rgb(0.9, 0.1, 0.13)
+        cr.fill_preserve()
+        cr.set_source_rgb(0.09, 0.09, 0.09)
+        cr.stroke()
+        cr.restore()
+        cr.arc(0, 0, r * 0.3, 0, 2 * math.pi)
+        cr.set_source_rgb(0.09, 0.09, 0.09)
+        cr.fill()
+        cr.arc(0, 0, r * 0.18, 0, 2 * math.pi)
+        cr.set_source_rgb(1.0, 1 - 0.8 * button, 1 - 0.8 * button)
+        cr.fill()
+        cr.pop_group_to_source()
+        cr.paint_with_alpha(alpha)
+        cr.restore()
+
+    @staticmethod
+    def _draw_heart(cr, x: float, y: float, r: float, alpha: float) -> None:
+        cr.save()
+        cr.translate(x, y)
+        cr.arc(-r * 0.5, -r * 0.15, r * 0.56, math.pi, 2 * math.pi)
+        cr.arc(r * 0.5, -r * 0.15, r * 0.56, math.pi, 2 * math.pi)
+        cr.line_to(0, r * 1.1)
+        cr.close_path()
+        cr.set_source_rgba(1.0, 0.42, 0.6, alpha)
+        cr.fill()
         cr.restore()
 
     # ---------------------------------------------------------------- input shape
@@ -1239,6 +1463,8 @@ class PetWindow(Gtk.Window):
         if window is not None:
             blocked = Gdk.WindowState.WITHDRAWN | Gdk.WindowState.ICONIFIED
             if window.get_state() & blocked:
+                if self._playing is not None:
+                    self._sync_celebration()  # nobody is watching: it stops
                 return True  # nothing to animate while hidden
 
         behaviour = self._behaviour()
@@ -1252,7 +1478,8 @@ class PetWindow(Gtk.Window):
             delay = self.sprite.delay_ms()
             self._next_frame_at = now + (delay / 1000.0 if delay > 0 else 0.1)
 
-        egg = self.sprite is None and self._active() is None
+        self._step_celebration(now)
+        egg = self.sprite is None and self._held_look() == EGG
         self._lift_px = self._offsets(behaviour)
         self._egg_rotation = self._egg_angle() if egg else 0.0
         self._egg_wobble = math.radians(self.burst.wobble(now)) if egg else 0.0
@@ -1262,8 +1489,8 @@ class PetWindow(Gtk.Window):
             self._egg_rotation,
             self._egg_wobble,
             self._squashed,
-            # Particles move every frame while they fly.
-            round(now * 1000 / FAST_TICK_MS) if self.burst.particles else None,
+            # Particles and celebrations move every frame.
+            round(now * 1000 / FAST_TICK_MS) if self.burst.particles or self._playing else None,
             behaviour.alpha,
             behaviour.glow,
             self.error is not None,
@@ -1446,7 +1673,7 @@ class PetWindow(Gtk.Window):
         self.config.set(animated=entry.get_active())
         self._sprite_key = None
         if self.state is not None:
-            self._sync_sprite(self.state.get("companion", {}))
+            self._sync_sprite()
         self._on_motion_changed()  # a static pet does not bob or run either
 
     def _on_agent_activity(self, entry: Gtk.CheckMenuItem) -> None:

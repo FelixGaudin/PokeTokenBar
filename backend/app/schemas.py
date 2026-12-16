@@ -64,7 +64,15 @@ class CompanionEventView(BaseModel):
     """A recent event. Clients show each `seq` once; reading never consumes it."""
 
     seq: int
-    kind: Literal["hatch", "evolve", "graduate", "ditto_reveal", "dex_completion"]
+    kind: Literal[
+        "hatch",
+        "evolve",
+        "graduate",
+        "ditto_reveal",
+        "release",
+        "dex_completion",
+        "incense_kept",
+    ]
     at: str
     # One line, as the floating pet pops it.
     text: str
@@ -76,6 +84,13 @@ class CompanionEventView(BaseModel):
     odds: int | None = None
     disguise_name: str | None = None
     badge: str | None = None
+    # Hatch: the tier its egg shows. Ditto reveal: the disguise's. Else the individual's.
+    rarity: Rarity | None = None
+    # The look a celebration starts from: an evolution's old stage, a Ditto's disguise.
+    from_species_id: int | None = None
+    from_name: str | None = None
+    from_form: str | None = None
+    from_shiny: bool = False
 
 
 class GrowthView(BaseModel):
@@ -98,6 +113,8 @@ class CompanionView(BaseModel):
     faces_back: bool = False
     # Seconds without usage while sulking, else 0.
     sulk_idle_seconds: float = 0.0
+    # "Kanto Incense burning" while a Regional Incense waits for the next hatch.
+    burning_incense: str | None = None
 
 
 class CostCoverageView(BaseModel):
@@ -236,6 +253,9 @@ class BagItemView(BaseModel):
     # Rare Candy only: how many can be fed at once, and what each count would do.
     max_use: int = 0
     previews: list["CandyPreviewView"] = Field(default_factory=list)
+    # One line on what using it does, and why it cannot be used right now.
+    hint: str | None = None
+    blocked_reason: str | None = None
 
 
 class CandyPreviewView(BaseModel):
@@ -259,6 +279,9 @@ class ShopItemView(BaseModel):
     passive: bool
     # The most that can be bought in one go: wallet / price, at most 1 for a passive item.
     max_count: int = 0
+    # Regional Incense: the region key, so the shop can offer the five on one card.
+    region: str | None = None
+    region_name: str | None = None
 
 
 class ShopEggView(BaseModel):
@@ -391,6 +414,18 @@ class KnownMoveView(BaseModel):
     learned_at_level: int
 
 
+class EvolutionLineView(BaseModel):
+    """The evolution line a Pokédex page shows for one individual."""
+
+    entry_id: str
+    is_shiny: bool
+    # The individual's form for its whole line; the sprite route resolves it per species.
+    form: str | None
+    # The form the page's species shows, to match the page's displayed appearance.
+    shown_form: str | None
+    stages: list[ChainSlot]
+
+
 class IndividualView(BaseModel):
     id: str
     is_active: bool
@@ -408,6 +443,7 @@ class IndividualView(BaseModel):
     moves: list[KnownMoveView] = Field(default_factory=list)
     # Prayers its egg received.
     prayers: int = 0
+    evolution: EvolutionLineView | None = None
 
 
 class AbilityView(BaseModel):
@@ -427,6 +463,8 @@ class PokemonDetailView(BaseModel):
     abilities: list[AbilityView] = Field(default_factory=list)
     moves: list[MoveView] = Field(default_factory=list)
     individuals: list[IndividualView] = Field(default_factory=list)
+    # One line per owned appearance, for when the page shows no individual.
+    evolutions: list[EvolutionLineView] = Field(default_factory=list)
 
 
 class RecapBucketView(BaseModel):
@@ -473,6 +511,13 @@ class SnapshotView(BaseModel):
     current_form: str | None = None
 
 
+class HatchRegionView(BaseModel):
+    key: str
+    name: str
+    generation: int
+    selected: bool
+
+
 class MetaView(BaseModel):
     last_refresh: str | None
     poll_interval: float
@@ -498,6 +543,9 @@ class MetaView(BaseModel):
     activity_view: Literal["monthlyBars", "recentHeatmap"] = "monthlyBars"
     growth_in_title: bool = False
     always_faces_back: bool = False
+    # Every generation, in dex order; eggs hatch from the selected ones.
+    hatch_regions: list[HatchRegionView] = Field(default_factory=list)
+    celebration_sounds: bool = True
 
 
 class AgentEventView(BaseModel):
@@ -575,6 +623,15 @@ class UseCandyRequest(BaseModel):
 class BuyItemRequest(BaseModel):
     kind: str
     count: int = 1
+
+
+class BurnIncenseRequest(BaseModel):
+    kind: str
+
+
+class HatchRegionRequest(BaseModel):
+    region: str
+    enabled: bool
 
 
 class BuyEggRequest(BaseModel):

@@ -9,7 +9,7 @@ import type {
   TrendWindow,
 } from "../types";
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(path, {
     ...init,
     headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
@@ -48,6 +48,11 @@ export const api = {
     }),
   useMint: () =>
     request<{ ok: boolean; message: string | null }>("/api/bag/mint", { method: "POST" }),
+  burnIncense: (kind: string) =>
+    request<{ ok: boolean; message: string | null }>("/api/bag/incense", {
+      method: "POST",
+      body: JSON.stringify({ kind }),
+    }),
   setDifficulty: (growth: number, shop: number) =>
     request<{ ok: boolean; message: string | null }>("/api/settings/difficulty", {
       method: "POST",
@@ -75,6 +80,16 @@ export const api = {
     }),
   setBackView: (enabled: boolean) =>
     request<{ ok: boolean; message: string | null }>("/api/settings/back-view", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
+  setHatchRegion: (region: string, enabled: boolean) =>
+    request<{ ok: boolean; message: string | null }>("/api/settings/hatch-region", {
+      method: "POST",
+      body: JSON.stringify({ region, enabled }),
+    }),
+  setCelebrationSounds: (enabled: boolean) =>
+    request<{ ok: boolean; message: string | null }>("/api/settings/celebration-sounds", {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),

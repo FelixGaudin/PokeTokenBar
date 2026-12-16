@@ -39,13 +39,47 @@ REGIONS: tuple[Region, ...] = (
     Region("hoenn", "Hoenn", 252, 386),
     Region("sinnoh", "Sinnoh", 387, 493),
     Region("unova", "Unova", 494, 649),
+    Region("kalos", "Kalos", 650, 721),
+    Region("alola", "Alola", 722, 809),
+    Region("galar", "Galar", 810, 905),
+    Region("paldea", "Paldea", 906, 1025),
 )
-NATIONAL = Region("national", "National", 1, 649)
+# Gen 1–5: the hatch pool before later generations became opt-in, and still the default.
+DEFAULT_HATCH_REGIONS: tuple[Region, ...] = REGIONS[:5]
 UNOWN_TOTAL = len(forms.forms_of(forms.UNOWN_SPECIES_ID))
 
 
 def region_for(species_id: int) -> Region | None:
     return next((r for r in REGIONS if r.contains(species_id)), None)
+
+
+def region_by_key(key: str) -> Region | None:
+    return next((r for r in REGIONS if r.key == key), None)
+
+
+def hatch_regions(keys: Iterable[str]) -> list[Region]:
+    """Selected regions in dex order; nothing valid selected means the default."""
+    wanted = set(keys)
+    return [r for r in REGIONS if r.key in wanted] or list(DEFAULT_HATCH_REGIONS)
+
+
+def dex_ceiling(regions: Iterable[Region]) -> int:
+    """Highest dex number in play: Gen 5 at least, else the newest of `regions`.
+
+    Caps evolution lines and the national dex, so a later generation's species (Sylveon,
+    Annihilape…) only appear once that generation is opted into.
+    """
+    return max([DEFAULT_HATCH_REGIONS[-1].last, *(r.last for r in regions)])
+
+
+def national(ceiling: int) -> Region:
+    return Region("national", "National", 1, ceiling)
+
+
+def state_ceiling(state: SaveState, selected: Iterable[Region]) -> int:
+    """The dex reaches the newest generation selected for hatching or already owned."""
+    owned = {region_for(sid) for sid in owned_species(state)}
+    return dex_ceiling([*selected, *(r for r in owned if r is not None)])
 
 
 @dataclass(frozen=True)
@@ -107,14 +141,19 @@ def completion(region: Region, owned: Mapping[int, bool]) -> RegionCompletion:
     return RegionCompletion(region, len(ids), sum(1 for sid in ids if owned[sid]))
 
 
-def region_completions(owned: Mapping[int, bool]) -> list[RegionCompletion]:
-    return [completion(r, owned) for r in REGIONS]
+def region_completions(
+    owned: Mapping[int, bool], ceiling: int = DEFAULT_HATCH_REGIONS[-1].last
+) -> list[RegionCompletion]:
+    """Regions up to `ceiling`, so a later generation's chip appears once it is in play."""
+    return [completion(r, owned) for r in REGIONS if r.first <= ceiling]
 
 
 @dataclass(frozen=True)
 class DexBadge:
     kind: str  # "region" | "regionShiny" | "unown" | "national" | "nationalShiny"
     region: Region | None = None
+    # The national dex's last species, for the national badges' text.
+    ceiling: int = DEFAULT_HATCH_REGIONS[-1].last
 
     @property
     def key(self) -> str:
@@ -154,25 +193,28 @@ class DexBadge:
         if self.kind == "unown":
             return f"You've collected all {UNOWN_TOTAL} Unown forms!"
         if self.kind == "national":
-            return "You've caught every Pokémon from Gen 1–5!"
+            generation = REGIONS.index(region_for(self.ceiling) or REGIONS[-1]) + 1
+            return f"You've caught every Pokémon from Gen 1–{generation}!"
         return "You've caught a shiny of every Pokémon!"
 
 
-def earned_badges(owned: Mapping[int, bool], unown_count: int) -> list[DexBadge]:
+def earned_badges(
+    owned: Mapping[int, bool], unown_count: int, ceiling: int = DEFAULT_HATCH_REGIONS[-1].last
+) -> list[DexBadge]:
     """Every badge earned, in announcement order."""
     out: list[DexBadge] = []
-    for c in region_completions(owned):
+    for c in region_completions(owned, ceiling):
         if c.is_complete:
             out.append(DexBadge("region", c.region))
         if c.is_shiny_complete:
             out.append(DexBadge("regionShiny", c.region))
     if unown_count >= UNOWN_TOTAL:
         out.append(DexBadge("unown"))
-    national = completion(NATIONAL, owned)
-    if national.is_complete:
-        out.append(DexBadge("national"))
-    if national.is_shiny_complete:
-        out.append(DexBadge("nationalShiny"))
+    whole = completion(national(ceiling), owned)
+    if whole.is_complete:
+        out.append(DexBadge("national", ceiling=ceiling))
+    if whole.is_shiny_complete:
+        out.append(DexBadge("nationalShiny", ceiling=ceiling))
     return out
 
 
@@ -181,11 +223,13 @@ def newly_earned(earned: Iterable[DexBadge], notified: Iterable[str]) -> list[De
     return [b for b in earned if b.key not in seen]
 
 
-def state_badges(state: SaveState) -> list[DexBadge]:
-    return earned_badges(owned_species(state), unown_forms(state))
+def state_badges(
+    state: SaveState, selected: Iterable[Region] = DEFAULT_HATCH_REGIONS
+) -> list[DexBadge]:
+    return earned_badges(owned_species(state), unown_forms(state), state_ceiling(state, selected))
 
 
-def seed_completions(state: SaveState) -> bool:
+def seed_completions(state: SaveState, selected: Iterable[Region] = DEFAULT_HATCH_REGIONS) -> bool:
     """Mark what is already complete as announced, once. True when keys were added.
 
     Runs at start-up and on every import, so a save from before this feature does not
@@ -194,18 +238,20 @@ def seed_completions(state: SaveState) -> bool:
     if state.dex_completions_seeded:
         return False
     state.dex_completions_seeded = True
-    keys = {b.key for b in state_badges(state)}
+    keys = {b.key for b in state_badges(state, selected)}
     if not keys:
         return False
     state.notified_dex_completions = sorted(set(state.notified_dex_completions) | keys)
     return True
 
 
-def check_completions(state: SaveState) -> list[DexBadge]:
+def check_completions(
+    state: SaveState, selected: Iterable[Region] = DEFAULT_HATCH_REGIONS
+) -> list[DexBadge]:
     """Badges earned since the last check, recorded as announced. None before seeding."""
     if not state.dex_completions_seeded:
         return []
-    fresh = newly_earned(state_badges(state), state.notified_dex_completions)
+    fresh = newly_earned(state_badges(state, selected), state.notified_dex_completions)
     if fresh:
         state.notified_dex_completions = sorted(
             set(state.notified_dex_completions) | {b.key for b in fresh}

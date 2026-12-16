@@ -62,7 +62,14 @@ export interface EggView {
 /** A recent event. Each `seq` is shown once; reading the state never consumes it. */
 export interface CompanionEvent {
   seq: number;
-  kind: "hatch" | "evolve" | "graduate" | "ditto_reveal" | "dex_completion";
+  kind:
+    | "hatch"
+    | "evolve"
+    | "graduate"
+    | "ditto_reveal"
+    | "release"
+    | "dex_completion"
+    | "incense_kept";
   at: string;
   /** One line, as the floating pet pops it. */
   text: string;
@@ -76,6 +83,13 @@ export interface CompanionEvent {
   disguise_name: string | null;
   /** The completion badge's key, for dex_completion. */
   badge: string | null;
+  /** Hatch: the tier its egg shows. Ditto reveal: the disguise's. Else the individual's. */
+  rarity: Rarity | null;
+  /** The look a celebration starts from: an evolution's old stage, a Ditto's disguise. */
+  from_species_id: number | null;
+  from_name: string | null;
+  from_form: string | null;
+  from_shiny: boolean;
 }
 
 export interface GrowthView {
@@ -97,6 +111,8 @@ export interface CompanionView {
   faces_back: boolean;
   /** Seconds without usage while sulking, else 0. */
   sulk_idle_seconds: number;
+  /** "Kanto Incense burning" while a Regional Incense waits for the next hatch. */
+  burning_incense: string | null;
 }
 
 /** Where a cost came from. Only "unknown without anything known" reads Unavailable. */
@@ -230,6 +246,9 @@ export interface BagItemView {
   /** Rare Candy only: how many can be fed at once, and what each count would do. */
   max_use: number;
   previews: CandyPreview[];
+  /** One line on what using it does, and why it cannot be used right now. */
+  hint: string | null;
+  blocked_reason: string | null;
 }
 
 export interface CandyPreview {
@@ -253,6 +272,9 @@ export interface ShopItemView {
   passive: boolean;
   /** How many one purchase can take: wallet ÷ price, at most 1 for a held item. */
   max_count: number;
+  /** Regional Incense: its region, so the five share one card. */
+  region: string | null;
+  region_name: string | null;
 }
 
 export interface ShopEggView {
@@ -390,6 +412,18 @@ export interface IndividualView {
   moves: { name: string; learned_at_level: number }[];
   /** Prayers its egg received. */
   prayers: number;
+  evolution: EvolutionLineView | null;
+}
+
+/** The evolution line a Pokédex page shows for one individual. */
+export interface EvolutionLineView {
+  entry_id: string;
+  is_shiny: boolean;
+  /** The individual's form for its whole line; the sprite route resolves it per species. */
+  form: string | null;
+  /** The form the page's species shows, to match the page's displayed appearance. */
+  shown_form: string | null;
+  stages: ChainSlot[];
 }
 
 export interface PokemonDetailView {
@@ -405,6 +439,8 @@ export interface PokemonDetailView {
   moves: MoveView[];
   /** Newest first, the one being raised first. Empty on earlier evolution stages. */
   individuals: IndividualView[];
+  /** One line per owned appearance, for when the page shows no individual. */
+  evolutions: EvolutionLineView[];
 }
 
 export type RecapScope = "week" | "month" | "year";
@@ -462,6 +498,17 @@ export interface MetaView {
   /** Growth % in the top bar and the tab title. */
   growth_in_title: boolean;
   always_faces_back: boolean;
+  /** Synthesized sounds for the hatch, evolve, graduate and farewell sequences. */
+  celebration_sounds: boolean;
+  /** Every generation in dex order; eggs hatch from the selected ones. */
+  hatch_regions: HatchRegionView[];
+}
+
+export interface HatchRegionView {
+  key: string;
+  name: string;
+  generation: number;
+  selected: boolean;
 }
 
 export type TrendWindow = "7d" | "14d" | "21d" | "month";

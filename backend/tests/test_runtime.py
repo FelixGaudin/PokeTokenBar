@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -7,7 +7,8 @@ import pytest
 from app import balance as B
 from app.balance import ItemKind, Rarity
 from app.config import Settings
-from app.runtime import AppRuntime
+from app.runtime import AppRuntime, evolution_source, evolution_stages
+from app.schemas import ChainSlot, DexChainSpecies, DexEntryView
 from app.state import DexEntry
 
 from .test_companion import StubPoke, three_stage_line
@@ -121,6 +122,27 @@ async def test_pokedex_cells_list_every_form_with_per_form_ownership(rt):
     trash = await rt.pokemon_detail(413, "trash")
     assert [i.id for i in trash.individuals] == ["t"] and trash.individuals[0].form == "trash"
     assert (await rt.pokemon_detail(413, "sandy")).individuals == []
+
+
+async def test_a_gigantamax_individual_fills_its_own_dex_slot(rt):
+    from app.state import migrate_profiles
+
+    state = rt.store.state
+    rt.poke.details[6] = slowpoke()
+    state.dex.append(
+        DexEntry(id="g", base_id=4, final_id=6, chain_order=[4, 5, 6], is_shiny=True, form="gmax")
+    )
+    migrate_profiles(state)
+    species = {s.species_id: s for s in rt.build_state().collection.pokedex}
+    charizard = {f.form: f for f in species[6].forms}
+    assert [(f.form, f.label) for f in species[6].forms] == [
+        ("normal", "Normal Form"), ("gmax", "Gigantamax Form")
+    ]
+    assert charizard["gmax"].is_shiny and not charizard["normal"].is_shiny
+    assert species[4].forms == [] and species[5].forms == []
+    detail = await rt.pokemon_detail(6, "gmax")
+    assert [i.form for i in detail.individuals] == ["gmax"]
+    assert (await rt.pokemon_detail(6, "normal")).individuals == []
 
 
 def test_form_names_and_sprite_urls_follow_pokeapi_naming(tmp_path):
@@ -304,7 +326,8 @@ async def test_every_selectable_candy_count_has_a_preview(rt):
 def test_shop_items_report_how_many_can_be_bought_at_once(rt):
     rt.store.state.used_since_install = 1_200_000_000
     items = {i.kind: i.max_count for i in rt.build_state().shop.items}
-    assert items == {"rareCandy": 2, "mint": 12, "shinyCharm": 0}
+    incenses = {f"{r}Incense": 1 for r in ("kanto", "johto", "hoenn", "sinnoh", "unova")}
+    assert items == {"rareCandy": 2, "mint": 12, "shinyCharm": 0, **incenses}
 
 
 # ------------------------------------------------------------- 2.5.7 views
@@ -387,3 +410,212 @@ def test_region_progress_agrees_with_the_pokedex_cells(rt):
         assert r.owned == len(cells)
         assert r.shiny_owned == sum(1 for s in cells if s.is_shiny)
     assert collection.dex_progress.badges == []
+
+
+# ---------------------------------------------------------------- evolution line
+
+
+def entry_view(
+    entry_id: str,
+    chain: list[int],
+    caught_at: str | None = "2023-11-14T22:13:20+00:00",
+    shiny: bool = False,
+    form: str | None = None,
+    active: bool = False,
+) -> DexEntryView:
+    return DexEntryView(
+        id=entry_id,
+        is_active=active,
+        base_id=chain[0],
+        final_id=chain[-1],
+        final_name=f"Mon{chain[-1]}",
+        rarity=Rarity.COMMON,
+        is_shiny=shiny,
+        nature=None,
+        nature_label=None,
+        caught_at=caught_at,
+        form=form,
+        chain=[DexChainSpecies(species_id=s, name=f"Mon{s}") for s in chain],
+    )
+
+
+def slot(species_id: int | None, current: bool = False, reached: bool = True) -> ChainSlot:
+    return ChainSlot(
+        species_id=species_id,
+        name=f"Mon{species_id}" if species_id else None,
+        reached=reached,
+        is_current=current,
+        mystery=not reached,
+    )
+
+
+def source(entries, selected=None, species_id=2, form=None, shiny=False) -> str | None:
+    chosen = evolution_source(selected, entries, species_id, form, shiny)
+    return chosen.id if chosen else None
+
+
+def test_a_finished_individual_shows_its_chain_ending_on_this_page():
+    assert evolution_stages(entry_view("v", [1, 2, 3]), 3, None) == [
+        slot(1), slot(2), slot(3, current=True)
+    ]
+
+
+def test_the_individual_being_raised_shows_the_home_line():
+    home = [slot(1), slot(2, current=True), slot(None, reached=False)]
+    raised = entry_view("r", [1, 2], caught_at=None, active=True)
+    assert evolution_stages(raised, 2, home) == home
+    # Without the Home line it falls back to the path it went through.
+    assert evolution_stages(raised, 2, []) == [slot(1), slot(2, current=True)]
+
+
+def test_a_single_stage_line_is_hidden():
+    assert evolution_stages(entry_view("l", [144]), 144, None) == []
+    assert evolution_stages(entry_view("l", [144], active=True), 144, [slot(144, True)]) == []
+
+
+def test_an_earlier_stage_page_shows_the_line_of_an_individual_that_passed_through():
+    venusaur = entry_view("venusaur", [1, 2, 3])
+    assert source([venusaur]) == "venusaur"
+    assert evolution_stages(venusaur, 2, None) == [slot(1), slot(2, current=True), slot(3)]
+
+
+def test_a_selected_individual_that_evolved_wins_over_a_longer_line():
+    ivysaur = entry_view("ivysaur", [1, 2])
+    venusaur = entry_view("venusaur", [1, 2, 3], caught_at="2027-01-15T08:00:00+00:00")
+    assert source([ivysaur, venusaur], selected=ivysaur) == "ivysaur"
+
+
+def test_an_individual_released_before_evolving_shows_a_longer_recorded_line():
+    # Nidoran's page: the only individual ending there was released at its first stage.
+    released = entry_view("released", [32], caught_at="2027-01-15T08:00:00+00:00")
+    nidoking = entry_view("nidoking", [32, 33, 34], caught_at="2020-09-13T12:26:40+00:00")
+    assert source([released, nidoking], selected=released, species_id=32) == "nidoking"
+    assert evolution_stages(nidoking, 32, None) == [slot(32, current=True), slot(33), slot(34)]
+    # Nothing longer recorded: the single stage stays hidden.
+    legendary = entry_view("legendary", [144])
+    assert source([legendary], selected=legendary, species_id=144) == "legendary"
+    assert evolution_stages(legendary, 144, None) == []
+
+
+def test_the_longest_line_wins_over_a_more_recent_shorter_one():
+    ivysaur = entry_view("ivysaur", [1, 2], caught_at="2027-01-15T08:00:00+00:00")
+    venusaur = entry_view("venusaur", [1, 2, 3], caught_at="2020-09-13T12:26:40+00:00")
+    assert source([ivysaur, venusaur], species_id=1) == "venusaur"
+    assert source([venusaur, ivysaur], species_id=1) == "venusaur"
+
+
+def test_the_choice_among_several_entries_is_deterministic():
+    old = entry_view("old", [1, 2, 3], caught_at="2020-09-13T12:26:40+00:00")
+    new = entry_view("new", [1, 2, 3], caught_at="2023-11-14T22:13:20+00:00")
+    raising = entry_view("raising", [1, 2], caught_at=None, active=True)
+    # The individual being raised first, else the most recent record, whatever the order.
+    assert source([old, new, raising]) == "raising"
+    assert source([old, new, raising.model_copy(update={"is_active": False})]) == "new"
+    assert source([new, old]) == "new"
+    # Equal times fall back to the id.
+    assert source([entry_view("a", [1, 2, 3]), entry_view("b", [1, 2, 3])]) == "b"
+    assert source([entry_view("b", [1, 2, 3]), entry_view("a", [1, 2, 3])]) == "b"
+
+
+def test_only_entries_in_the_shown_appearance_and_form_count():
+    normal = entry_view("normal", [1, 2, 3], caught_at="2020-09-13T12:26:40+00:00")
+    shiny = entry_view("shiny", [1, 2, 3], shiny=True)
+    assert source([normal, shiny], shiny=False) == "normal"
+    assert source([normal, shiny], shiny=True) == "shiny"
+    plant = entry_view("plant", [412, 413], caught_at="2027-01-15T08:00:00+00:00", form="plant")
+    sandy = entry_view("sandy", [412, 413], form="sandy")
+    assert source([plant, sandy], species_id=413, form="sandy") == "sandy"
+    # Mothim has one look, whatever the cloak: the latest catch wins.
+    mothims = [
+        entry_view("p", [412, 414], caught_at="2027-01-15T08:00:00+00:00", form="plant"),
+        entry_view("s", [412, 414], form="sandy"),
+    ]
+    assert source(mothims, species_id=414) == "p"
+
+
+def test_no_entry_through_this_species_hides_the_line():
+    assert source([entry_view("charizard", [4, 5, 6])]) is None
+    assert source([]) is None
+
+
+async def test_the_detail_page_carries_the_evolution_lines(rt):
+    from app.state import MonState, migrate_profiles
+
+    state = rt.store.state
+    rt.poke.details[1] = slowpoke()
+    state.dex += [
+        DexEntry(id="v", base_id=1, final_id=3, chain_order=[1, 2, 3],
+                 names={str(s): {"en": f"Mon{s}"} for s in (1, 2, 3)}),
+        DexEntry(id="s", base_id=1, final_id=1, chain_order=[1], is_shiny=True,
+                 released_at=datetime(2026, 9, 1, tzinfo=UTC), names={"1": {"en": "Mon1"}}),
+    ]
+    migrate_profiles(state)
+
+    venusaur = await rt.pokemon_detail(3)
+    line = venusaur.individuals[0].evolution
+    assert line.entry_id == "v"
+    assert [(s.species_id, s.name, s.is_current) for s in line.stages] == [
+        (1, "Mon1", False), (2, "Mon2", False), (3, "Mon3", True)
+    ]
+    # No individual ends on Ivysaur: the page line comes from the Venusaur that passed through.
+    ivysaur = await rt.pokemon_detail(2)
+    assert ivysaur.individuals == []
+    assert [(e.entry_id, e.shown_form, e.is_shiny) for e in ivysaur.evolutions] == [
+        ("v", None, False)
+    ]
+    assert [s.is_current for s in ivysaur.evolutions[0].stages] == [False, True, False]
+    # The shiny Bulbasaur was released at its first stage: no line of its own colours.
+    bulbasaur = await rt.pokemon_detail(1)
+    assert [i.id for i in bulbasaur.individuals] == ["s"]
+    assert bulbasaur.individuals[0].evolution is None
+    assert [e.entry_id for e in bulbasaur.evolutions] == ["v"]
+
+    # An Ivysaur being raised shows the Home card's line, its next stage still hidden.
+    state.active = MonState(
+        base_id=1, current_id=2, path_ids=[1, 2], planned_path_ids=[1, 2, 3], stage_index=1,
+        total_forms=3,
+    )
+    migrate_profiles(state)
+    rt.companion.current_line = three_stage_line()
+    raising = await rt.pokemon_detail(2)
+    line = raising.individuals[0].evolution
+    assert raising.individuals[0].is_active
+    assert line.stages == rt.build_state().companion.active.chain
+    assert [(s.species_id, s.is_current, s.mystery) for s in line.stages] == [
+        (1, False, False), (2, True, False), (None, False, True)
+    ]
+    # The Bulbasaur page now follows the one being raised over the longer recorded line.
+    assert [e.entry_id for e in (await rt.pokemon_detail(1)).evolutions] == [
+        raising.individuals[0].id
+    ]
+
+# --------------------------------------------- hatch generations and Regional Incense
+
+
+def test_incense_reaches_the_shop_bag_and_companion_views(rt):
+    rt.store.state.inventory = {"kantoIncense": 1, "johtoIncense": 1}
+    view = rt.build_state()
+    shop = {i.kind: i for i in view.shop.items}
+    assert (shop["kantoIncense"].label, shop["kantoIncense"].region) == ("Kanto Incense", "kanto")
+    assert shop["kantoIncense"].description.endswith("a Pokémon from Kanto.")
+    bag = {b.kind: b for b in view.bag}
+    assert bag["kantoIncense"].usable and bag["kantoIncense"].hint == "Kanto chance ↑ · next hatch"
+
+    rt.companion.burn_incense(ItemKind.KANTO_INCENSE)
+    view = rt.build_state()
+    assert view.companion.burning_incense == "Kanto Incense burning"
+    johto = next(b for b in view.bag if b.kind == "johtoIncense")
+    assert not johto.usable and johto.blocked_reason.startswith("Kanto Incense is already burning")
+
+
+def test_hatch_generations_reach_the_meta_and_the_dex_progress(rt):
+    meta = rt.build_state().meta
+    assert [(r.key, r.generation, r.selected) for r in meta.hatch_regions][4:6] == [
+        ("unova", 5, True),
+        ("kalos", 6, False),
+    ]
+    progress = rt.build_state().collection.dex_progress
+    assert (len(progress.regions), progress.national_total) == (5, 649)
+    rt.companion.set_hatch_region("paldea", True)
+    progress = rt.build_state().collection.dex_progress
+    assert (len(progress.regions), progress.national_total) == (9, 1025)

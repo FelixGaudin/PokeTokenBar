@@ -3,8 +3,9 @@
 A form belongs to the individual and is drawn once for its whole line. Each species of
 the line shows it when it has that form and its default otherwise: a Sandy Burmy that
 evolves into Mothim keeps "sandy" on record but looks like Mothim. Values are PokéAPI
-form identifiers. Only forms with an animated Black/White sprite are listed, the same
-source that bounds hatchable species; gender differences are not forms.
+form identifiers. Only forms with an animated sprite are listed: Black/White for regular
+forms, the same source that bounds hatchable species, and Showdown for Gigantamax. Gender
+differences are not forms.
 
 Forms change appearance, names and collection slots. Types, stats and moves keep the
 species' default-form data.
@@ -15,7 +16,11 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from .balance import collection_weight
+from .balance import (
+    FACTOR_FORM_DENOMINATOR,
+    FACTOR_FORM_DENOMINATOR_COLLECTED,
+    collection_weight,
+)
 from .pokeapi import LANG_FALLBACKS
 
 
@@ -27,6 +32,12 @@ class FormEntry:
     # PokéAPI variety whose static PNG shows this form (10006.png for Sky Shaymin);
     # None when the static sprite is named like the animated one (412-sandy.png).
     pokemon_id: int | None = None
+    # A trait of the individual with its own odds instead of the form weighting (Gigantamax).
+    is_factor: bool = False
+    # The animated GIF only exists on Showdown, named by `pokemon_id`.
+    showdown: bool = False
+    # Named by the app: PokéAPI names it in few languages.
+    app_label: str | None = None
 
 
 def _forms(*entries: tuple[str, int] | tuple[str, int, int]) -> list[FormEntry]:
@@ -101,12 +112,46 @@ CATALOG: dict[int, list[FormEntry]] = {
     ),
 }
 
-# Catalogued species whose line starts elsewhere. The form is drawn at hatch, so Cherubi
-# and Darumaka eggs already know which Cherrim or Darmanitan they will become.
-_LINE_BASE = {413: 412, 421: 420, 423: 422, 555: 554, 586: 585}
+# Species -> (pokemon-form id, variety id) of its Gigantamax form, Gen 1-5 only. Their
+# usual look is named "normal": PokéAPI's default form of these species has no name.
+_GIGANTAMAX = {
+    3: (10364, 10195), 6: (10365, 10196), 9: (10366, 10197), 12: (10367, 10198),
+    25: (10368, 10199), 52: (10369, 10200), 68: (10370, 10201), 94: (10371, 10202),
+    99: (10372, 10203), 131: (10373, 10204), 133: (10374, 10205), 143: (10375, 10206),
+    569: (10376, 10207),
+}
+# Appended after any regular forms, so the species keeps its own default first.
+CATALOG.update(
+    {
+        species: [
+            *CATALOG.get(species, [FormEntry("normal", species)]),
+            FormEntry(
+                "gmax", form_id, pokemon_id,
+                is_factor=True, showdown=True, app_label="Gigantamax Form",
+            ),
+        ]
+        for species, (form_id, pokemon_id) in _GIGANTAMAX.items()
+    }
+)
 
-# Castform, Rotom, Kyurem and Genesect have no official name for their usual look.
-_UNNAMED_DEFAULT = {351, 479, 646, 649}
+# Catalogued species whose line starts elsewhere. The form is drawn at hatch, so Cherubi
+# and Darumaka eggs already know which Cherrim or Darmanitan they will become. The base is
+# the hatch index's (no `evolves_from`): Pichu for Pikachu, Munchlax for Snorlax.
+_LINE_BASE = {
+    413: 412, 421: 420, 423: 422, 555: 554, 586: 585,
+    3: 1, 6: 4, 9: 7, 12: 10, 25: 172, 68: 66, 94: 92, 99: 98, 143: 446, 569: 568,
+}
+
+
+def has_only_factor_forms(species_id: int) -> bool:
+    """The species' only other looks are factors (Charizard, Pikachu…)."""
+    others = CATALOG.get(species_id, [])[1:]
+    return bool(others) and all(e.is_factor for e in others)
+
+
+# Castform, Rotom, Kyurem, Genesect and the Gigantamax species have no official name for
+# their usual look.
+_UNNAMED_DEFAULT = {351, 479, 646, 649} | {s for s in CATALOG if has_only_factor_forms(s)}
 NORMAL_FORM = {
     "en": "Normal Form",
     "ko": "노말폼",
@@ -155,15 +200,39 @@ def is_default(species_id: int, form: str | None) -> bool:
     return not forms or resolve(species_id, form) == forms[0]
 
 
-def roll(r: int, forms: list[str], collected: set[str]) -> str:
-    """Drawn after the species: uncollected forms weigh 2, collected ones 1."""
-    weights = [collection_weight(2, f in collected) for f in forms]
+def factor_forms(base_id: int) -> set[str]:
+    """Forms of the line that are factor traits rather than weighted forms."""
+    return {e.form for s in form_species(base_id) for e in CATALOG[s] if e.is_factor}
+
+
+def roll(r: int, forms: list[str], factors: set[str], collected: set[str]) -> str:
+    """Drawn after the species, from one random value.
+
+    A line with factor forms first spends `r % n`: zero picks a factor. `n` is 8 while
+    any factor of the line is uncollected and 16 once all are. Otherwise the remaining
+    bits pick among the other forms: uncollected forms weigh 2, collected ones 1.
+    `factors` has no default: forgetting it would give a factor the 2:1 weighting.
+    """
+    hits = [f for f in forms if f in factors]
+    regular = [f for f in forms if f not in factors]
+    if hits:
+        n = (
+            FACTOR_FORM_DENOMINATOR_COLLECTED
+            if all(f in collected for f in hits)
+            else FACTOR_FORM_DENOMINATOR
+        )
+        hit = r % n == 0
+        r //= n
+        if hit:
+            return hits[r % len(hits)]
+    weights = [collection_weight(2, f in collected) for f in regular]
     remaining = r % sum(weights)
-    for form, weight in zip(forms[:-1], weights[:-1], strict=True):
+    for form, weight in zip(regular[:-1], weights[:-1], strict=True):
         remaining -= weight
         if remaining < 0:
             return form
-    return forms[-1]
+    # The catalog's defaults are never factors, so a line always has a regular form.
+    return regular[-1]
 
 
 def collected_line_forms(base_id: int, owned: set[tuple[int, str]]) -> set[str]:
@@ -198,20 +267,29 @@ def static_sprite_name(species_id: int, form: str | None) -> str:
     return sprite_name(species_id, form)
 
 
+def animated_asset(species_id: int, form: str | None) -> tuple[str, str]:
+    """Folder under sprites/pokemon/ and stem of the animated GIF. Showdown names it by
+    the variety id; the cache keeps `sprite_name` either way."""
+    entry = _entry(species_id, form)
+    if entry is not None and entry.showdown and entry.pokemon_id is not None:
+        return "other/showdown/", str(entry.pokemon_id)
+    return "versions/generation-v/black-white/animated/", sprite_name(species_id, form)
+
+
 def unown_symbol(form: str | None) -> str:
     resolved = resolve(UNOWN_SPECIES_ID, form) or "a"
     return {"exclamation": "!", "question": "?"}.get(resolved, resolved.upper())
 
 
 def name_resource(species_id: int, form: str | None) -> int | None:
-    """PokéAPI `pokemon-form` id with this form's localized name. Unown and the unnamed
-    usual looks need none."""
+    """PokéAPI `pokemon-form` id with this form's localized name. Unown, the unnamed
+    usual looks and the forms the app names need none."""
     if species_id == UNOWN_SPECIES_ID:
         return None
     if species_id in _UNNAMED_DEFAULT and is_default(species_id, form):
         return None
     entry = _entry(species_id, form)
-    return entry.form_id if entry is not None else None
+    return entry.form_id if entry is not None and entry.app_label is None else None
 
 
 def name_resources(species_id: int) -> list[int]:
@@ -240,6 +318,9 @@ def label(
         return unown_symbol(resolved)
     if species_id in _UNNAMED_DEFAULT and is_default(species_id, resolved):
         return NORMAL_FORM.get(lang, NORMAL_FORM["en"])
+    entry = _entry(species_id, resolved)
+    if entry is not None and entry.app_label is not None:
+        return entry.app_label
     resource = name_resource(species_id, resolved)
     by_lang = (names(resource) if resource is not None else None) or {}
     for code in (*LANG_FALLBACKS.get(lang, (lang,)), "en"):

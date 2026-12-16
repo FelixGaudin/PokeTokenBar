@@ -33,6 +33,15 @@ Above the pet, one thing at a time: a speech bubble (limit alert, then an agent'
 then an agent's question) wins over the petting heart, which wins over the hover callout.
 Hatches, evolutions, graduations and the like pop the callout for 6 seconds on their own.
 
+Hatches, evolutions, Ditto reveals, graduations and releases also play a short sequence in
+the pet's window, in order, while it is on screen: the egg rocks and glows before the
+hatchling pops out, the old and new silhouettes alternate, a Poké Ball pulls the Pokémon
+in, a released one hops, turns and walks off before a new egg drops. Until the reveal the
+pet keeps the old look, its hover callout hides the name ("About to hatch!") and the event
+callout waits; a graduation pops at once, a release says nothing. It is a reduced version
+of the web UI's: no light outside the window, no pixel-art particles, no sound, and
+desktop animations off or power saver gives short fades instead.
+
 The Pokemon turns its back after 3 hours without token usage (it is sulking) and faces you
 again as soon as you use tokens. Sulking is not sleep: it keeps moving.
 
@@ -130,8 +139,8 @@ endpoints; the cleaning and the caps are the protection.
 
 ## Tests
 
-The pure modules (`agent.py`, `prayer.py`, `petting.py`, `fmt.py`) import no `gi`, so their
-tests run under the repo venv: `.venv/bin/python -m pytest pet/tests -q`.
+The pure modules (`agent.py`, `celebration.py`, `prayer.py`, `petting.py`, `fmt.py`) import
+no `gi`, so their tests run under the repo venv: `.venv/bin/python -m pytest pet/tests -q`.
 
 ## Requirements
 

@@ -6,6 +6,9 @@ for most models, less for the newest ones). Current Claude models serve their 1M
 context at standard rates, except Haiku 5.5: a request whose prompt (input, cache
 writes and cache reads together) is over 100,000 tokens pays its higher rates.
 
+An id TABLE does not list is priced from the public price catalog (see
+price_catalog) when one is installed. TABLE rows always win over the catalog.
+
 There is deliberately no family fallback: a model id containing "opus" is not
 evidence that it shares another model's price. An unknown id has no price, and its
 cost reads as "Unavailable" rather than borrowing a guess or reading as free.
@@ -15,6 +18,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
@@ -34,6 +38,41 @@ class ModelRate:
 
 
 ZERO = ModelRate(0.0, 0.0, 0.0, 0.0)
+
+
+@dataclass(frozen=True)
+class Prices:
+    rate: ModelRate
+    # A missing cache rate means that bucket cannot be priced, which is not "free".
+    has_cache_write: bool = True
+    has_cache_read: bool = True
+
+
+@dataclass(frozen=True)
+class ModelPrices:
+    base: Prices
+    # Ascending (threshold, prices): a prompt over a threshold pays that whole set.
+    tiers: tuple[tuple[int, Prices], ...] = ()
+
+    def cost(self, *, input: int, output: int, cache_write: int, cache_read: int) -> float | None:
+        if min(input, output, cache_write, cache_read) < 0:
+            return None
+        prices = self.base
+        for threshold, tier in self.tiers:
+            if input + cache_write + cache_read > threshold:
+                prices = tier
+        if cache_write != 0 and not prices.has_cache_write:
+            return None
+        if cache_read != 0 and not prices.has_cache_read:
+            return None
+        r = prices.rate
+        return (
+            input * r.input
+            + output * r.output
+            + cache_write * r.cache_write
+            + cache_read * r.cache_read
+        )
+
 
 _OPUS = ModelRate.per_million(5, 25, 6.25, 0.5)
 _SONNET_4 = ModelRate.per_million(3, 15, 3.75, 0.3)
@@ -84,31 +123,53 @@ def model_key(model: str) -> str:
     return _ALIASES.get(key, key)
 
 
+def _table_prices(rate: ModelRate) -> Prices:
+    # A zero write rate in TABLE means "no supported write rate", not "free".
+    return Prices(rate, has_cache_write=rate.cache_write != 0)
+
+
+def _table_row(key: str, rate: ModelRate) -> ModelPrices:
+    if key not in LONG_PROMPT:
+        return ModelPrices(_table_prices(rate))
+    threshold, long_rate = LONG_PROMPT[key]
+    return ModelPrices(_table_prices(rate), ((threshold, _table_prices(long_rate)),))
+
+
+_TABLE_PRICES = {key: _table_row(key, rate) for key, rate in TABLE.items()}
+
+_catalog: Mapping[str, ModelPrices] = {}
+
+
+def install_catalog(models: Mapping[str, ModelPrices]) -> None:
+    """Use these catalog rows for ids TABLE does not list; an empty map removes them."""
+    global _catalog
+    for key in sorted(models.keys() & _TABLE_PRICES.keys()):
+        if models[key] != _TABLE_PRICES[key]:
+            log.warning(
+                "Price catalog disagrees with pricing.TABLE for %s; keeping the table's rates",
+                key,
+            )
+    _catalog = dict(models)
+
+
+def _prices_for(model: str) -> ModelPrices | None:
+    key = model_key(model)
+    return _TABLE_PRICES.get(key) or _catalog.get(key)
+
+
 def rate_for(model: str) -> ModelRate:
-    return TABLE.get(model_key(model), ZERO)
+    prices = _prices_for(model)
+    return prices.base.rate if prices else ZERO
 
 
 def estimated_cost(
     model: str, *, input: int, output: int, cache_write: int, cache_read: int
 ) -> float | None:
-    """Table price of one request, or None when the model has no verified rate."""
-    key = model_key(model)
-    r = TABLE.get(key)
-    if r is None or min(input, output, cache_write, cache_read) < 0:
+    """Price of one request, or None when the model has no verified rate."""
+    prices = _prices_for(model)
+    if prices is None:
         return None
-    if key in LONG_PROMPT:
-        threshold, long_rate = LONG_PROMPT[key]
-        if input + cache_write + cache_read > threshold:
-            r = long_rate
-    # A zero write rate means "no supported write rate", not "free".
-    if cache_write != 0 and r.cache_write == 0:
-        return None
-    return (
-        input * r.input
-        + output * r.output
-        + cache_write * r.cache_write
-        + cache_read * r.cache_read
-    )
+    return prices.cost(input=input, output=output, cache_write=cache_write, cache_read=cache_read)
 
 
 def cost(model: str, *, input: int, output: int, cache_write: int, cache_read: int) -> float:
@@ -137,6 +198,7 @@ def note_unpriced(model: str) -> None:
     """Log a missing price row once per process, so it is noticed but never spams."""
     if first_unpriced_sighting(model):
         log.warning(
-            "Unpriced model: %s — its cost shows as Unavailable until pricing.TABLE has a row",
+            "Unpriced model: %s — its cost shows as Unavailable until pricing.TABLE or the"
+            " price catalog has a row",
             model,
         )

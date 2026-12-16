@@ -9,13 +9,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import httpx
 
 from . import balance as B
-from . import dex_progress, forms
+from . import dex_progress, forms, pricing
 from .accounts import AccountFolder, discover, parse_entries
 from .agent import AgentRelay
 from .balance import ItemKind, Rarity
@@ -23,6 +24,7 @@ from .companion import CandyWindow, CompanionEvent, CompanionService
 from .config import Settings
 from .limits import LimitsProvider, LimitStatus, LimitsUnavailable
 from .pokeapi import PokeAPIClient, resolve_name
+from .price_catalog import PriceCatalog
 from .profile import STAT_KEYS, PokemonDetails, PokemonProfile, actual_stat, stat_bar_scale
 from .readers.claude_code import PROVIDER_ID, CostCoverage
 from .recap import activity_grid, current_streak, make_recap, merge_ledger, prune_ledger
@@ -49,7 +51,9 @@ from .schemas import (
     DexProgressView,
     DexSpeciesView,
     EggView,
+    EvolutionLineView,
     GrowthView,
+    HatchRegionView,
     IndividualView,
     KnownMoveView,
     LimitsView,
@@ -73,7 +77,7 @@ from .schemas import (
     UsageView,
     WalletView,
 )
-from .sprites import SpriteStore
+from .sprites import SpriteStore, upcoming_species, warm_up_requests
 from .state import DexEntry, MonState, PreferenceStore, SaveState, StateStore
 from .usage import DayUsage, PeriodUsage, UsageService, UsageSnapshot
 
@@ -96,6 +100,11 @@ ITEM_LABELS = {
     ItemKind.RARE_CANDY: "Rare Candy",
     ItemKind.MINT: "Mint",
     ItemKind.SHINY_CHARM: "Shiny Charm",
+    ItemKind.KANTO_INCENSE: "Kanto Incense",
+    ItemKind.JOHTO_INCENSE: "Johto Incense",
+    ItemKind.HOENN_INCENSE: "Hoenn Incense",
+    ItemKind.SINNOH_INCENSE: "Sinnoh Incense",
+    ItemKind.UNOVA_INCENSE: "Unova Incense",
 }
 
 EGG_LABELS: dict[Rarity | None, tuple[str, str]] = {
@@ -159,6 +168,12 @@ class AppRuntime:
         )
         self.extra_accounts: list[AccountLimits] = []
         self.agent = AgentRelay()
+        self.price_catalog: PriceCatalog | None = None
+        if settings.price_catalog_enabled:
+            self.price_catalog = PriceCatalog(settings.price_catalog_file)
+        # Switched off, prices come from the table alone, even with a download on disk.
+        cached = self.price_catalog.models if self.price_catalog else None
+        pricing.install_catalog(cached or {})
 
         self.snapshot: UsageSnapshot | None = None
         self.last_refresh: datetime | None = None
@@ -167,6 +182,7 @@ class AppRuntime:
         self._http: httpx.AsyncClient | None = None
         # Fire-and-forget warmups, referenced until done so they are not collected.
         self._background: set[asyncio.Task] = set()
+        self._warming_sprites = False
 
     # -- compatibility accessors for the default account -------------------
 
@@ -209,11 +225,46 @@ class AppRuntime:
         while True:
             try:
                 await self.refresh()
+                # After the usage pass, so a slow or failing download never delays it.
+                await self._refresh_prices()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 - the loop must survive any single failure
                 log.exception("refresh failed")
+            # Here rather than in refresh(), so tests driving refresh() stay offline.
+            self._kick_sprite_warm_up()
             await asyncio.sleep(max(5.0, self.settings.poll_interval))
+
+    def _kick_sprite_warm_up(self) -> None:
+        if self._warming_sprites or self.store.state.active is None:
+            return
+        self._warming_sprites = True
+        task = asyncio.create_task(self._warm_evolution_sprites())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
+    async def _warm_evolution_sprites(self) -> None:
+        """Puts the sprites of the forms still ahead on disk, so an evolution never waits
+        on a download. Files already there cost one existence check."""
+        try:
+            mon = self.store.state.active
+            if mon is None:
+                return
+            client = await self.http()
+            for species_id in upcoming_species(mon):
+                for req in warm_up_requests(mon.is_shiny):
+                    await self.sprites.prefetch(
+                        client,
+                        species_id,
+                        animated=req.animated,
+                        shiny=req.shiny,
+                        form=mon.form,
+                        back=req.back,
+                    )
+        except Exception:  # noqa: BLE001 - a warm-up must never take the loop down
+            log.exception("sprite warm-up failed")
+        finally:
+            self._warming_sprites = False
 
     # -- refresh -----------------------------------------------------------
 
@@ -351,6 +402,17 @@ class AppRuntime:
             else:
                 owners[key] = account.id
 
+    async def _refresh_prices(self) -> None:
+        if self.price_catalog is None:
+            return
+        models = await self.price_catalog.refresh(time.time())
+        if models is None:
+            return
+        # Between usage passes, so no total mixes old and new rates.
+        async with self._refresh_lock:
+            pricing.install_catalog(models)
+        await self.refresh()
+
     async def _refresh_limits(self, account: AccountLimits) -> None:
         if time.time() < account.next_attempt:
             return
@@ -417,6 +479,8 @@ class AppRuntime:
                 activity_view=prefs.activity_view,
                 growth_in_title=prefs.growth_in_title,
                 always_faces_back=prefs.always_faces_back,
+                hatch_regions=self._hatch_region_views(),
+                celebration_sounds=prefs.celebration_sounds,
             ),
             agent=AgentFeedView(
                 epoch=self.agent.epoch,
@@ -455,6 +519,40 @@ class AppRuntime:
         name = line.display_name(species_id, lang) if line else f"#{species_id}"
         return self.companion.form_display_name(name, species_id, form)
 
+    def _active_chain(self, a: MonState) -> list[ChainSlot]:
+        line = self.companion.current_line
+        lang = self.store.state.language
+        chain: list[ChainSlot] = []
+        for idx in range(a.total_forms):
+            reached = idx <= a.stage_index
+            species_id = (
+                a.path_ids[idx]
+                if reached and idx < len(a.path_ids)
+                else (a.planned_path_ids[idx] if idx < len(a.planned_path_ids) else None)
+            )
+            # Future forms are deliberately hidden so the evolution stays a surprise.
+            chain.append(
+                ChainSlot(
+                    species_id=species_id if reached else None,
+                    name=(
+                        line.display_name(species_id, lang)
+                        if (reached and line and species_id)
+                        else None
+                    ),
+                    reached=reached,
+                    is_current=idx == a.stage_index,
+                    mystery=not reached,
+                )
+            )
+        return chain
+
+    def _hatch_region_views(self) -> list[HatchRegionView]:
+        selected = self.companion.hatch_regions
+        return [
+            HatchRegionView(key=r.key, name=r.name, generation=i + 1, selected=r in selected)
+            for i, r in enumerate(dex_progress.REGIONS)
+        ]
+
     def _companion_view(self) -> CompanionView:
         state = self.store.state
         hatch_at = self.companion.egg_hatch_threshold
@@ -471,34 +569,8 @@ class AppRuntime:
         active_view: ActiveView | None = None
         a = state.active
         if a is not None:
-            line = self.companion.current_line
-            lang = state.language
             threshold = self.companion.stage_threshold_of(a)
             is_final = a.stage_index >= a.total_forms - 1
-
-            chain: list[ChainSlot] = []
-            for idx in range(a.total_forms):
-                reached = idx <= a.stage_index
-                species_id = (
-                    a.path_ids[idx]
-                    if reached and idx < len(a.path_ids)
-                    else (a.planned_path_ids[idx] if idx < len(a.planned_path_ids) else None)
-                )
-                # Future forms are deliberately hidden so the evolution stays a surprise.
-                chain.append(
-                    ChainSlot(
-                        species_id=species_id if reached else None,
-                        name=(
-                            line.display_name(species_id, lang)
-                            if (reached and line and species_id)
-                            else None
-                        ),
-                        reached=reached,
-                        is_current=idx == a.stage_index,
-                        mystery=not reached,
-                    )
-                )
-
             active_view = ActiveView(
                 base_id=a.base_id,
                 species_id=a.current_id,
@@ -514,8 +586,8 @@ class AppRuntime:
                 threshold=threshold,
                 progress=min(1.0, max(0.0, a.used_at_stage / threshold)) if threshold else 0.0,
                 tokens_to_next=max(0, threshold - a.used_at_stage),
-                chain=chain,
-                line_loaded=line is not None,
+                chain=self._active_chain(a),
+                line_loaded=self.companion.current_line is not None,
                 hatched_at=a.hatched_at.isoformat() if a.hatched_at else None,
                 growth_multiplier=B.REPEAT_GROWTH_MULTIPLIER if a.has_growth_boost else None,
                 is_high_value=self.companion.is_high_value_companion,
@@ -525,6 +597,7 @@ class AppRuntime:
             )
 
         growth = self.companion.growth()
+        incense = self.companion.burning_incense
         return CompanionView(
             display_state=self.companion.display_state,
             egg=egg,
@@ -536,6 +609,7 @@ class AppRuntime:
             faces_back=a is not None
             and (self.prefs.prefs.always_faces_back or self.companion.display_state == "sulk"),
             sulk_idle_seconds=self.companion.sulk_idle,
+            burning_incense=f"{incense.name} Incense burning" if incense else None,
         )
 
     def _history_views(self, month: list[DayUsage]) -> tuple[ActivityView, StreakView]:
@@ -695,13 +769,28 @@ class AppRuntime:
     def _bag_view(self) -> list[BagItemView]:
         out: list[BagItemView] = []
         has_active = self.store.state.active is not None
+        burning = self.companion.burning_incense
+        selected = self.companion.hatch_regions
         for kind in ItemKind:
             count = self.companion.item_count(kind)
             if count <= 0:
                 continue
             max_use = 0
             previews: list[CandyPreviewView] = []
-            if kind is ItemKind.RARE_CANDY:
+            hint: str | None = None
+            blocked: str | None = None
+            region = dex_progress.region_by_key(kind.incense_region or "")
+            if region is not None:
+                hint = f"{region.name} chance ↑ · next hatch"
+                if burning is not None:
+                    blocked = (
+                        f"{burning.name} Incense is already burning. "
+                        "Only one incense can burn at a time."
+                    )
+                elif region not in selected:
+                    blocked = f"Turn on {region.name} in Settings → Hatch generations to burn it."
+                usable = blocked is None
+            elif kind is ItemKind.RARE_CANDY:
                 # One use feeds at most the preview cap, so every count shows its effect.
                 max_use = min(self.companion.max_candy_use, MAX_CANDY_PREVIEWS)
                 usable = max_use > 0
@@ -733,6 +822,8 @@ class AppRuntime:
                     usable=usable,
                     max_use=max_use,
                     previews=previews,
+                    hint=hint,
+                    blocked_reason=blocked,
                 )
             )
         return out
@@ -751,6 +842,13 @@ class AppRuntime:
                 "on every future hatch."
             ),
         }
+        regions = {k: dex_progress.region_by_key(k.incense_region or "") for k in ItemKind}
+        for kind, region in regions.items():
+            if region is not None:
+                descriptions[kind] = (
+                    "When burned, raises the chance that your next hatch is a Pokémon "
+                    f"from {region.name}."
+                )
         items = [
             ShopItemView(
                 kind=kind.value,
@@ -763,6 +861,8 @@ class AppRuntime:
                 owned=kind.is_passive and self.companion.item_count(kind) > 0,
                 passive=kind.is_passive,
                 max_count=self.companion.max_buy_count(kind),
+                region=region.key if (region := regions[kind]) else None,
+                region_name=region.name if region else None,
             )
             for kind in ItemKind
         ]
@@ -852,6 +952,23 @@ class AppRuntime:
             ),
         )
 
+    def _dex_entry_view(self, entry: DexEntry) -> DexEntryView:
+        return self._entry_view(
+            entry_id=entry.id,
+            is_active=False,
+            is_released=entry.is_released,
+            base_id=entry.base_id,
+            final_id=entry.final_id,
+            chain=entry.chain_order,
+            names=entry.names,
+            rarity=entry.rarity,
+            is_shiny=entry.is_shiny,
+            nature=entry.nature,
+            caught_at=entry.caught_at,
+            profile=entry.profile,
+            form=entry.form,
+        )
+
     def _collection_view(self) -> CollectionView:
         state = self.store.state
         lang = state.language
@@ -860,23 +977,7 @@ class AppRuntime:
 
         for entry in state.dex:
             counts[entry.rarity.value] = counts.get(entry.rarity.value, 0) + 1
-            catch_log.append(
-                self._entry_view(
-                    entry_id=entry.id,
-                    is_active=False,
-                    is_released=entry.is_released,
-                    base_id=entry.base_id,
-                    final_id=entry.final_id,
-                    chain=entry.chain_order,
-                    names=entry.names,
-                    rarity=entry.rarity,
-                    is_shiny=entry.is_shiny,
-                    nature=entry.nature,
-                    caught_at=entry.caught_at,
-                    profile=entry.profile,
-                    form=entry.form,
-                )
-            )
+            catch_log.append(self._dex_entry_view(entry))
         # Newest first is only the default; the client re-sorts.
         catch_log.sort(key=lambda e: e.caught_at or "", reverse=True)
 
@@ -938,7 +1039,7 @@ class AppRuntime:
             counts_by_rarity=counts,
             catch_log=catch_log,
             pokedex=sorted(species.values(), key=lambda s: s.species_id),
-            dex_progress=_dex_progress_view(state),
+            dex_progress=_dex_progress_view(state, self.companion.hatch_regions),
         )
 
     # -- detail page -------------------------------------------------------
@@ -1056,8 +1157,50 @@ class AppRuntime:
                 if len(individuals) > before:
                     individuals.insert(0, individuals.pop())
 
+        entries = [self._dex_entry_view(e) for e in state.dex]
+        active_chain: list[ChainSlot] = []
+        if a is not None:
+            entries.append(self._active_entry(a))
+            active_chain = self._active_chain(a)
+        by_id = {e.id: e for e in entries}
+
+        def evolution(source: DexEntryView | None) -> EvolutionLineView | None:
+            if source is None:
+                return None
+            raised = active_chain if source.is_active else None
+            stages = evolution_stages(source, species_id, raised)
+            if not stages:
+                return None
+            return EvolutionLineView(
+                entry_id=source.id,
+                is_shiny=source.is_shiny,
+                form=source.form,
+                shown_form=forms.resolve(species_id, source.form),
+                stages=stages,
+            )
+
+        views = [v for _, v in individuals]
+        for view in views:
+            selected = by_id.get(view.id)
+            view.evolution = evolution(
+                evolution_source(selected, entries, species_id, view.form, view.is_shiny)
+            )
+        appearances = dict.fromkeys(
+            (forms.resolve(species_id, e.form), e.is_shiny)
+            for e in entries
+            if any(c.species_id == species_id for c in e.chain)
+        )
+        lines = [
+            evolution(evolution_source(None, entries, species_id, shown, shiny))
+            for shown, shiny in appearances
+        ]
         return _detail_view(
-            species_id, name or details.name.title(), rarity, details, [v for _, v in individuals]
+            species_id,
+            name or details.name.title(),
+            rarity,
+            details,
+            views,
+            [line for line in lines if line is not None],
         )
 
     # -- recap -------------------------------------------------------------
@@ -1113,13 +1256,19 @@ def _event_view(e: CompanionEvent) -> CompanionEventView:
         odds=e.odds,
         disguise_name=e.disguise_name,
         badge=e.badge,
+        rarity=e.rarity,
+        from_species_id=e.from_species_id,
+        from_name=e.from_name,
+        from_form=e.from_form,
+        from_shiny=e.from_shiny,
     )
 
 
-def _dex_progress_view(state: SaveState) -> DexProgressView:
+def _dex_progress_view(state: SaveState, selected: list[dex_progress.Region]) -> DexProgressView:
     owned = dex_progress.owned_species(state)
     unown = dex_progress.unown_forms(state)
-    national = dex_progress.completion(dex_progress.NATIONAL, owned)
+    ceiling = dex_progress.state_ceiling(state, selected)
+    national = dex_progress.completion(dex_progress.national(ceiling), owned)
     return DexProgressView(
         regions=[
             RegionProgressView(
@@ -1133,7 +1282,7 @@ def _dex_progress_view(state: SaveState) -> DexProgressView:
                 is_complete=c.is_complete,
                 is_shiny_complete=c.is_shiny_complete,
             )
-            for c in dex_progress.region_completions(owned)
+            for c in dex_progress.region_completions(owned, ceiling)
         ],
         national_owned=national.owned,
         national_shiny_owned=national.shiny_owned,
@@ -1148,7 +1297,7 @@ def _dex_progress_view(state: SaveState) -> DexProgressView:
                 emoji=b.emoji,
                 label=b.label,
             )
-            for b in dex_progress.earned_badges(owned, unown)
+            for b in dex_progress.earned_badges(owned, unown, ceiling)
         ],
     )
 
@@ -1162,12 +1311,66 @@ def _graduate_view(e: DexEntry, lang: str) -> RecapGraduateView:
     )
 
 
+def _passed_through(entry: DexEntryView, species_id: int, form: str | None) -> bool:
+    """The individual reached this species in this form: the Pokédex ownership rule."""
+    return any(c.species_id == species_id for c in entry.chain) and forms.resolve(
+        species_id, entry.form
+    ) == forms.resolve(species_id, form)
+
+
+def evolution_source(
+    selected: DexEntryView | None,
+    entries: Sequence[DexEntryView],
+    species_id: int,
+    form: str | None,
+    shiny: bool,
+) -> DexEntryView | None:
+    """Whose evolution line a Pokédex page shows.
+
+    The selected individual when it went through more than this one stage. Otherwise (an
+    earlier stage's page, where no individual ends, or one released before evolving) an
+    individual that went through this species in the shown form and colours: the one being
+    raised, else the longest line, then the latest catch, then the id.
+    """
+    if selected is not None and len(selected.chain) > 1:
+        return selected
+    matches = [e for e in entries if e.is_shiny == shiny and _passed_through(e, species_id, form)]
+    raised = next((e for e in matches if e.is_active), None)
+    if raised is not None:
+        return raised
+    return max(matches, key=lambda e: (len(e.chain), e.caught_at or "", e.id), default=None)
+
+
+def evolution_stages(
+    entry: DexEntryView, species_id: int, active_chain: Sequence[ChainSlot] | None
+) -> list[ChainSlot]:
+    """The individual being raised shows the Home card's line; any other shows the stages
+    it went through, this page's species current. Empty for a single stage."""
+    if active_chain:
+        stages = list(active_chain)
+    else:
+        ids = [c.species_id for c in entry.chain]
+        current = len(ids) - 1 - ids[::-1].index(species_id) if species_id in ids else -1
+        stages = [
+            ChainSlot(
+                species_id=c.species_id,
+                name=c.name,
+                reached=True,
+                is_current=i == current,
+                mystery=False,
+            )
+            for i, c in enumerate(entry.chain)
+        ]
+    return stages if len(stages) > 1 else []
+
+
 def _detail_view(
     species_id: int,
     name: str,
     rarity: Rarity | None,
     details: PokemonDetails,
     individuals: list[IndividualView],
+    evolutions: list[EvolutionLineView],
 ) -> PokemonDetailView:
     return PokemonDetailView(
         species_id=species_id,
@@ -1187,6 +1390,7 @@ def _detail_view(
             for m in details.moves
         ],
         individuals=individuals,
+        evolutions=evolutions,
     )
 
 

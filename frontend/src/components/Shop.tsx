@@ -44,6 +44,10 @@ export function Shop({
 }) {
   const { shop, wallet, companion } = state;
   const hasActive = companion.active !== null;
+  // The five Regional Incenses share one card with a region picker.
+  const incenses = shop.items.filter((i) => i.region !== null);
+  const [incenseKind, setIncenseKind] = useState<string | null>(null);
+  const incense = incenses.find((i) => i.kind === incenseKind) ?? incenses[0];
 
   return (
     <div className="stack">
@@ -70,14 +74,39 @@ export function Shop({
 
       <Panel title="Items">
         <div className="cards">
-          {shop.items.map((item) => (
+          {shop.items
+            .filter((item) => item.region === null)
+            .map((item) => (
+              <ItemCard
+                key={item.kind}
+                item={item}
+                busy={busy}
+                onBuy={(count) => onBuyItem(item.kind, count)}
+              />
+            ))}
+          {incense && (
             <ItemCard
-              key={item.kind}
-              item={item}
+              key="incense"
+              item={incense}
               busy={busy}
-              onBuy={(count) => onBuyItem(item.kind, count)}
+              onBuy={(count) => onBuyItem(incense.kind, count)}
+              picker={
+                <select
+                  className="shopItem__picker"
+                  aria-label="Region"
+                  value={incense.kind}
+                  disabled={busy}
+                  onChange={(e) => setIncenseKind(e.target.value)}
+                >
+                  {incenses.map((i) => (
+                    <option key={i.kind} value={i.kind}>
+                      {i.region_name}
+                    </option>
+                  ))}
+                </select>
+              }
             />
-          ))}
+          )}
         </div>
       </Panel>
 
@@ -107,10 +136,12 @@ function ItemCard({
   item,
   busy,
   onBuy,
+  picker,
 }: {
   item: ShopItemView;
   busy: boolean;
   onBuy: (count: number) => void;
+  picker?: React.ReactNode;
 }) {
   const max = Math.max(1, item.max_count);
   const [selected, setSelected] = useState(1);
@@ -130,6 +161,7 @@ function ItemCard({
         <div>
           <h3 className="card__title">{item.label}</h3>
           {item.passive && <span className="tag">Held item</span>}
+          {picker}
         </div>
       </div>
       <p className="card__desc">{item.description}</p>

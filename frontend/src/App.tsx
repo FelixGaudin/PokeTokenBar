@@ -2,15 +2,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "./lib/api";
 import { tokens } from "./lib/format";
 import { Bag } from "./components/Bag";
+import { Battle } from "./components/Battle";
 import { Collection } from "./components/Collection";
 import { Home } from "./components/Home";
 import { Settings } from "./components/Settings";
 import { Shop } from "./components/Shop";
 import { Sprite } from "./components/Primitives";
+import { CelebrationStage, cardView, useCelebrations } from "./components/Celebration";
+import { EGG } from "./lib/celebration";
 import type { CompanionEvent, GrowthView, Rarity, StateView } from "./types";
 import "./styles/controls.css";
 
-const TABS = ["Home", "Shop", "Bag", "Collection", "Settings"] as const;
+const TABS = ["Home", "Shop", "Bag", "Collection", "Battle", "Settings"] as const;
 type Tab = (typeof TABS)[number];
 
 const POLL_MS = 5_000;
@@ -22,23 +25,6 @@ interface Toast {
   message: string;
   tone: "ok" | "error";
 }
-
-type CelebrationKind = Exclude<CompanionEvent["kind"], "dex_completion">;
-
-const EVENT_COPY: Record<CelebrationKind, (e: CompanionEvent) => string> = {
-  hatch: (e) =>
-    e.shiny
-      ? e.odds
-        ? `A shiny ${e.name} hatched! (1 in ${e.odds})`
-        : `A shiny ${e.name} hatched!`
-      : `${e.name} hatched!`,
-  evolve: (e) => `Evolved into ${e.name}!`,
-  graduate: (e) => `${e.name} graduated to the Pokédex!`,
-  ditto_reveal: (e) =>
-    e.shiny
-      ? `You thought it was ${e.disguise_name ?? "something else"} — it was a shiny Ditto!`
-      : `${e.disguise_name ?? "It"} was a Ditto all along!`,
-};
 
 /** An event's identity across polls; `at` keeps a backend restart's new seq 1 apart. */
 function eventKey(e: CompanionEvent): string {
@@ -58,7 +44,7 @@ export default function App() {
   const [dexEntry, setDexEntry] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const [celebration, setCelebration] = useState<CompanionEvent | null>(null);
+  const [battleChallenge, setBattleChallenge] = useState(false);
   const toastId = useRef(0);
   // Events already shown, or present when the page loaded (those are not news).
   const seenEvents = useRef<Set<string> | null>(null);
@@ -68,6 +54,13 @@ export default function App() {
     setToasts((prev) => [...prev, { id, message, tone }]);
     window.setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== id)), 4200);
   }, []);
+
+  const celebrations = useCelebrations({
+    notify,
+    sounds: state?.meta.celebration_sounds ?? true,
+    backView: state?.meta.always_faces_back ?? false,
+  });
+  const { feed: playEvents, clear: clearCelebrations } = celebrations;
 
   const load = useCallback(
     async (force = false) => {
@@ -80,16 +73,18 @@ export default function App() {
         const seen = seenEvents.current;
         seenEvents.current = new Set(feed.map(eventKey));
         if (seen !== null) {
-          for (const e of feed.filter((ev) => !seen.has(eventKey(ev)))) {
+          const fresh = feed.filter((ev) => !seen.has(eventKey(ev)));
+          for (const e of fresh) {
             if (e.kind === "dex_completion") notify(`${e.title ?? ""} ${e.text}`.trim());
-            else setCelebration(e);
+            else if (e.kind === "incense_kept") notify(e.text);
           }
+          playEvents(fresh);
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       }
     },
-    [notify],
+    [notify, playEvents],
   );
 
   useEffect(() => {
@@ -120,12 +115,6 @@ export default function App() {
       window.removeEventListener("offline", update);
     };
   }, [load]);
-
-  useEffect(() => {
-    if (!celebration) return;
-    const timer = window.setTimeout(() => setCelebration(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [celebration]);
 
   const titleGrowth = state?.meta.growth_in_title ? growthText(state.companion.growth) : null;
   useEffect(() => {
@@ -171,6 +160,12 @@ export default function App() {
     );
   }
 
+  const active = state.companion.active;
+  // Held at the look before the next reveal, like the card.
+  const mark = cardView(
+    celebrations,
+    active ? { speciesId: active.species_id, shiny: active.is_shiny, form: active.form, back: false } : EGG,
+  ).look;
   const wallet = state.wallet.available_tokens;
   const bagCount = state.bag.reduce((sum, item) => sum + (item.passive ? 0 : item.count), 0);
 
@@ -179,12 +174,8 @@ export default function App() {
       <header className="topbar">
         <div className="topbar__brand">
           <span className="topbar__mark" aria-hidden="true">
-            {state.companion.active ? (
-              <Sprite
-                speciesId={state.companion.active.species_id}
-                shiny={state.companion.active.is_shiny}
-                size={34}
-              />
+            {mark.speciesId !== null ? (
+              <Sprite speciesId={mark.speciesId} shiny={mark.shiny} form={mark.form} size={34} />
             ) : (
               "🥚"
             )}
@@ -211,6 +202,11 @@ export default function App() {
               {name === "Bag" && bagCount > 0 && <span className="tabs__count">{bagCount}</span>}
               {name === "Collection" && state.collection.total > 0 && (
                 <span className="tabs__count">{state.collection.total}</span>
+              )}
+              {name === "Battle" && battleChallenge && tab !== "Battle" && (
+                <span className="tabs__count" title="Someone challenges you">
+                  !
+                </span>
               )}
             </button>
           ))}
@@ -242,7 +238,9 @@ export default function App() {
       )}
 
       <main className="content">
-        {tab === "Home" && <Home state={state} onOpenDexEntry={openDexEntry} />}
+        {tab === "Home" && (
+          <Home state={state} celebrations={celebrations} onOpenDexEntry={openDexEntry} />
+        )}
         {tab === "Shop" && (
           <Shop
             state={state}
@@ -257,12 +255,17 @@ export default function App() {
             busy={busy}
             onUseCandy={(count) => void act(() => api.useCandy(count))}
             onUseMint={() => void act(() => api.useMint())}
+            onBurnIncense={(kind) => void act(() => api.burnIncense(kind))}
             onShop={() => setTab("Shop")}
           />
         )}
         {tab === "Collection" && (
           <Collection state={state} openId={dexEntry} onOpen={setDexEntry} />
         )}
+        {/* Always mounted: a challenge can arrive while another tab is open. */}
+        <div hidden={tab !== "Battle"}>
+          <Battle active={tab === "Battle"} onAttention={setBattleChallenge} />
+        </div>
         {tab === "Settings" && (
           <Settings
             state={state}
@@ -273,30 +276,18 @@ export default function App() {
             onTrendWindow={(window) => void act(() => api.setTrendWindow(window))}
             onGrowthInTitle={(enabled) => void act(() => api.setGrowthInTitle(enabled))}
             onBackView={(enabled) => void act(() => api.setBackView(enabled))}
-            onImported={() => void load()}
+            onHatchRegion={(region, enabled) => void act(() => api.setHatchRegion(region, enabled))}
+            onCelebrationSounds={(enabled) => void act(() => api.setCelebrationSounds(enabled))}
+            onImported={() => {
+              clearCelebrations();
+              void load();
+            }}
             notify={notify}
           />
         )}
       </main>
 
-      {celebration && (
-        <div className="celebration" role="status" onClick={() => setCelebration(null)}>
-          <div className={`celebration__card ${celebration.shiny ? "is-shiny" : ""}`}>
-            {celebration.species_id && (
-              <Sprite
-                speciesId={celebration.species_id}
-                shiny={Boolean(celebration.shiny)}
-                form={celebration.form ?? null}
-                size={120}
-                alt=""
-              />
-            )}
-            <p className="celebration__text">
-              {EVENT_COPY[celebration.kind as CelebrationKind](celebration)}
-            </p>
-          </div>
-        </div>
-      )}
+      <CelebrationStage c={celebrations} />
 
       <div className="toasts" aria-live="polite">
         {toasts.map((t) => (

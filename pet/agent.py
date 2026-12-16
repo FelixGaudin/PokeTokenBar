@@ -11,7 +11,7 @@ passed in. Coordinates are GTK's: pixels, y pointing down.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal
 
@@ -233,13 +233,6 @@ def hearts_showing(alert_active: bool, summary: Summary) -> bool:
     return not alert_active and bubble_for(None, summary) is None
 
 
-def should_pop_event(
-    event_seq: int | None, last_seen_seq: int | None, pet_visible: bool, bubble_showing: bool
-) -> bool:
-    fresh = event_seq is not None and event_seq != last_seen_seq
-    return fresh and pet_visible and not bubble_showing
-
-
 def agent_title(
     label: str | None,
     unlabeled: str,
@@ -338,14 +331,3 @@ def ease_in_out(t: float) -> float:
     """Smoothstep: close enough to the cubic-bezier(0.42, 0, 0.58, 1) upstream uses."""
     t = min(1.0, max(0.0, t))
     return t * t * (3 - 2 * t)
-
-
-def latest_event(events: Sequence[object] | None) -> dict | None:
-    """The newest companion event (by seq) in /api/state's `companion.events`."""
-    best: dict | None = None
-    for event in events or ():
-        if not isinstance(event, dict) or not isinstance(event.get("seq"), int):
-            continue
-        if best is None or event["seq"] > best["seq"]:
-            best = event
-    return best

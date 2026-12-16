@@ -11,12 +11,14 @@ export function Bag({
   busy,
   onUseCandy,
   onUseMint,
+  onBurnIncense,
   onShop,
 }: {
   state: StateView;
   busy: boolean;
   onUseCandy: (count: number) => void;
   onUseMint: () => void;
+  onBurnIncense: (kind: string) => void;
   onShop: () => void;
 }) {
   const { bag, companion } = state;
@@ -87,6 +89,18 @@ export function Bag({
               );
             }
 
+            if (item.hint !== null) {
+              return (
+                <IncenseCard
+                  key={item.kind}
+                  item={item}
+                  head={head}
+                  busy={busy}
+                  onBurn={() => onBurnIncense(item.kind)}
+                />
+              );
+            }
+
             return (
               <article key={item.kind} className="card">
                 {head}
@@ -112,6 +126,60 @@ export function Bag({
         </div>
       </Panel>
     </div>
+  );
+}
+
+function IncenseCard({
+  item,
+  head,
+  busy,
+  onBurn,
+}: {
+  item: BagItemView;
+  head: React.ReactNode;
+  busy: boolean;
+  onBurn: () => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+
+  return (
+    <article className="card">
+      {head}
+      {confirming && item.usable ? (
+        <div className="eggCard__confirm">
+          <p>Burn it for your next hatch?</p>
+          <div className="eggCard__actions">
+            <button className="btn" onClick={() => setConfirming(false)}>
+              Cancel
+            </button>
+            <button
+              className="btn btn--primary"
+              disabled={busy}
+              onClick={() => {
+                setConfirming(false);
+                onBurn();
+              }}
+            >
+              Use
+            </button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="card__foot">
+            <span className="dim">{item.hint}</span>
+            <button
+              className="btn btn--primary"
+              disabled={busy || !item.usable}
+              onClick={() => setConfirming(true)}
+            >
+              Use
+            </button>
+          </div>
+          {item.blocked_reason && <p className="eggCard__locked">{item.blocked_reason}</p>}
+        </>
+      )}
+    </article>
   );
 }
 

@@ -40,5 +40,11 @@ services:
       # Set to 0 to skip the credential read and the api.anthropic.com call entirely.
       PTB_LIMITS_ENABLED: ${PTB_LIMITS_ENABLED:-1}
       PTB_LIMITS_INTERVAL: ${PTB_LIMITS_INTERVAL:-300}
+      # Daily models.dev download that prices Claude models the built-in table lacks.
+      # Set to 0 to skip it; costs then use the built-in table alone.
+      PTB_PRICE_CATALOG_ENABLED: ${PTB_PRICE_CATALOG_ENABLED:-1}
       PTB_CLAUDE_ACCOUNTS_ROOT: /host/accounts
       PTB_CLAUDE_ACCOUNT_DIRS: ${PTB_CLAUDE_ACCOUNT_DIRS:-}
+      # What a LAN battle opponent types to reach you, e.g. 192.168.1.20:8420. Optional: the
+      # Battle tab shows the address your browser used when it is not localhost.
+      PTB_BATTLE_ADDRESS: ${PTB_BATTLE_ADDRESS:-}

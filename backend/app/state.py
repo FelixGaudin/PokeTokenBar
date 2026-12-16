@@ -15,7 +15,7 @@ from typing import Any
 from pydantic import AliasChoices, BaseModel, Field, ValidationError, field_validator
 
 from . import balance as B
-from . import forms
+from . import dex_progress, forms
 from .balance import Rarity
 from .profile import MAX_TOKEN_VALUE, PokemonProfile, fnv1a64, reconstructed_growth
 
@@ -170,6 +170,11 @@ class SaveState(BaseModel):
     egg_prefetch_base_id: int | None = None
     # Prayers over the current egg; they move onto the Pokémon when it hatches.
     egg_prayers: PrayerRecord | None = None
+    # The burning Regional Incense's region: set from the Bag, spent by the hatch it biases.
+    pending_incense: str | None = None
+    # Hatches in a row from lines already graduated; at the pity threshold the next egg
+    # is drawn from lines not graduated yet.
+    repeat_hatch_streak: int = 0
 
     active: MonState | None = None
     dex: list[DexEntry] = Field(default_factory=list)
@@ -200,6 +205,17 @@ class SaveState(BaseModel):
     @classmethod
     def _lenient_egg_prayers(cls, v: Any) -> PrayerRecord | None:
         return _lenient_prayers(v)
+
+    @field_validator("pending_incense", mode="before")
+    @classmethod
+    def _lenient_incense(cls, v: Any) -> str | None:
+        # An unknown region is no incense: never a bias nobody bought.
+        return v if v in B.INCENSE_REGIONS else None
+
+    @field_validator("repeat_hatch_streak", mode="before")
+    @classmethod
+    def _lenient_streak(cls, v: Any) -> int:
+        return v if isinstance(v, int) and not isinstance(v, bool) else 0
 
     @field_validator("notified_dex_completions", mode="before")
     @classmethod
@@ -247,6 +263,7 @@ def sanitize(state: SaveState) -> None:
     state.used_since_install = min(MAX_TOKEN_VALUE, max(0, state.used_since_install))
     state.spent_tokens = min(MAX_TOKEN_VALUE, max(0, state.spent_tokens))
     state.egg_usage = min(MAX_TOKEN_VALUE, max(0, state.egg_usage))
+    state.repeat_hatch_streak = min(MAX_TOKEN_VALUE, max(0, state.repeat_hatch_streak))
     # Prayers belong to an egg: a hatched save has none left over.
     if state.active is not None:
         state.egg_prayers = None
@@ -479,6 +496,18 @@ class Preferences(BaseModel):
     growth_in_title: bool = False
     # Always show the companion from behind, not only while it sulks.
     always_faces_back: bool = False
+    # Chiptune sounds during the hatch, evolution, graduation and farewell sequences.
+    celebration_sounds: bool = True
+    # Generations eggs hatch from, by region key. Gen 6–9 are opt-in.
+    hatch_regions: list[str] = Field(
+        default_factory=lambda: [r.key for r in dex_progress.DEFAULT_HATCH_REGIONS]
+    )
+
+    @field_validator("hatch_regions", mode="before")
+    @classmethod
+    def _lenient_hatch_regions(cls, v: Any) -> list[str]:
+        keys = v if isinstance(v, list) else []
+        return [r.key for r in dex_progress.hatch_regions(k for k in keys if isinstance(k, str))]
 
 
 class PreferenceStore:
