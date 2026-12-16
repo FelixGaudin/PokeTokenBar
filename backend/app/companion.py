@@ -13,6 +13,7 @@ import random
 import time
 import uuid
 from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from typing import NamedTuple
@@ -20,8 +21,9 @@ from typing import NamedTuple
 from . import balance as B
 from . import dex_progress, forms
 from .balance import ItemKind, Rarity
+from .dex_progress import Region
 from .pokeapi import EvoLine, EvoNode, PokeAPIClient
-from .profile import MAX_TOKEN_VALUE, PokemonProfile
+from .profile import MAX_TOKEN_VALUE, PokemonProfile, gender_allows
 from .state import DexEntry, MonState, PrayerRecord, PreferenceStore, SaveState, StateStore
 
 log = logging.getLogger(__name__)
@@ -43,10 +45,12 @@ DETAILS_RETRY_SECONDS = 300.0
 
 @dataclass(frozen=True)
 class CompanionEvent:
-    """A hatch, evolution, graduation, Ditto reveal or Pokédex completion."""
+    """A hatch, evolution, graduation, Ditto reveal, release or Pokédex completion."""
 
     seq: int
-    kind: str  # "hatch" | "evolve" | "graduate" | "ditto_reveal" | "dex_completion"
+    # "hatch" | "evolve" | "graduate" | "ditto_reveal" | "release" | "dex_completion"
+    # | "incense_kept"
+    kind: str
     at: datetime
     # One line, as the floating pet pops it.
     text: str
@@ -60,11 +64,25 @@ class CompanionEvent:
     disguise_name: str | None = None
     # The completion badge's key, for dex_completion.
     badge: str | None = None
+    # What a celebration shows before its reveal, so clients never name the result early.
+    # rarity: the hatch's tier cue, the disguise's for a Ditto reveal, else the individual's.
+    rarity: Rarity | None = None
+    # The look before the reveal: the old stage of an evolution, a Ditto's disguise.
+    from_species_id: int | None = None
+    from_name: str | None = None
+    from_form: str | None = None
+    from_shiny: bool = False
 
 
 class Growth(NamedTuple):
     kind: str  # "hatch" for the egg, "growth" once hatched
     percent: int
+
+
+class BaseRoll(NamedTuple):
+    base_id: int
+    # The incense region this roll was biased toward; None for an unbiased roll.
+    incense: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,7 +156,7 @@ class CompanionService:
         # fetch can tell that its result is stale and discard it.
         self._generation = 0
         # Completions earned before this feature existed are not news.
-        if dex_progress.seed_completions(self.state):
+        if dex_progress.seed_completions(self.state, self.hatch_regions):
             self.store.save()
 
     # ------------------------------------------------------------------
@@ -151,7 +169,7 @@ class CompanionService:
 
     def save(self) -> None:
         # Every change of ownership is saved through here, so a completion is caught at once.
-        for badge in dex_progress.check_completions(self.state):
+        for badge in dex_progress.check_completions(self.state, self.hatch_regions):
             self._announce("dex_completion", badge.body, title=badge.title, badge=badge.key)
         self.store.save()
 
@@ -162,6 +180,21 @@ class CompanionService:
     @property
     def shop_difficulty(self) -> float:
         return self.prefs.prefs.shop_difficulty if self.prefs else B.DEFAULT_DIFFICULTY
+
+    @property
+    def hatch_regions(self) -> list[Region]:
+        """Generations eggs hatch from; Gen 1–5 unless the preference says otherwise."""
+        return dex_progress.hatch_regions(self.prefs.prefs.hatch_regions if self.prefs else ())
+
+    @property
+    def dex_ceiling(self) -> int:
+        """Newest species evolution lines may reach: Gen 5 or the newest selected."""
+        return dex_progress.dex_ceiling(self.hatch_regions)
+
+    @property
+    def burning_incense(self) -> Region | None:
+        key = self.state.pending_incense
+        return dex_progress.region_by_key(key) if key else None
 
     @property
     def owns_shiny_charm(self) -> bool:
@@ -461,7 +494,10 @@ class CompanionService:
                 if not self._revealing_ditto:
                     await self._reveal_ditto()
                 break
-            if not node.children:
+            gender = a.profile.gender if a.profile else None
+            allowed = node.children_for(gender)
+            # A male Combee has nowhere to go: it graduates as Combee.
+            if not allowed:
                 self._graduate()
                 break
 
@@ -471,15 +507,16 @@ class CompanionService:
             nxt: EvoNode | None = None
             if next_index < len(a.planned_path_ids):
                 planned_id = a.planned_path_ids[next_index]
-                nxt = next((c for c in node.children if c.species_id == planned_id), None)
+                nxt = next((c for c in allowed if c.species_id == planned_id), None)
             if nxt is None:
-                nxt = self._pick_planned_child(node, a.base_id)
-                fallback = [node.species_id] + self._evolution_plan(nxt, a.base_id)
+                nxt = self._pick_planned_child(node, a.base_id, gender)
+                fallback = [node.species_id] + self._evolution_plan(nxt, a.base_id, gender)
                 repaired = repaired_plan(a.path_ids, a.stage_index, fallback)
                 a.planned_path_ids = repaired
                 a.total_forms = len(repaired)
                 log.info("evolve: repaired invalid planned path for base %d", a.base_id)
 
+            old_id = a.current_id
             old_name = self.form_display_name(
                 line.display_name(a.current_id, state.language), a.current_id, a.form
             )
@@ -499,6 +536,11 @@ class CompanionService:
                 shiny=a.is_shiny,
                 species_id=nxt.species_id,
                 form=a.form,
+                rarity=a.rarity,
+                from_species_id=old_id,
+                from_name=old_name,
+                from_form=a.form,
+                from_shiny=a.is_shiny,
             )
 
         self._reconcile_profile_growth()
@@ -531,29 +573,37 @@ class CompanionService:
         if a is None or a.profile is None:
             return
         details = self.poke.cached_details(a.current_id)
-        if details is not None:
-            a.profile.enrich(details)
+        if details is None:
+            return
+        unrolled = a.profile.gender is None
+        a.profile.enrich(details)
+        # The route was planned before the gender existed; only untaken steps change.
+        if unrolled and a.profile.gender is not None and self.current_line is not None:
+            self._normalise_evolution_state(self.current_line)
+
+    async def _fetch_details(self, species_id: int) -> bool:
+        """Load a species' details unless a recent attempt failed. True once cached."""
+        if self.poke.cached_details(species_id) is not None:
+            return True
+        failed_at = self._details_failed_at.get(species_id)
+        if failed_at is not None and time.monotonic() - failed_at < DETAILS_RETRY_SECONDS:
+            return False
+        try:
+            await self.poke.pokemon_details(species_id)
+        except Exception as exc:  # noqa: BLE001 - details are enrichment, never required
+            self._details_failed_at[species_id] = time.monotonic()
+            log.info("details for %d unavailable (%s)", species_id, exc)
+            return False
+        self._details_failed_at.pop(species_id, None)
+        return True
 
     async def _warm_active_details(self) -> None:
         """Fetch details for the species being raised, then enrich its profile."""
         a = self.state.active
         if a is None or a.profile is None:
             return
-        if self.poke.cached_details(a.current_id) is not None:
-            self._enrich_active()
-            return
-        failed_at = self._details_failed_at.get(a.current_id)
-        if failed_at is not None and time.monotonic() - failed_at < DETAILS_RETRY_SECONDS:
-            return
         generation = self._generation
-        try:
-            await self.poke.pokemon_details(a.current_id)
-        except Exception as exc:  # noqa: BLE001 - details are enrichment, never required
-            self._details_failed_at[a.current_id] = time.monotonic()
-            log.info("details for %d unavailable (%s)", a.current_id, exc)
-            return
-        self._details_failed_at.pop(a.current_id, None)
-        if self._generation == generation:
+        if await self._fetch_details(a.current_id) and self._generation == generation:
             self._enrich_active()
 
     def enrich_dex(self, species_id: int) -> bool:
@@ -569,9 +619,9 @@ class CompanionService:
                 changed = changed or entry.profile.model_dump() != before
         a = self.state.active
         if a is not None and a.current_id == species_id and a.profile is not None:
-            before = a.profile.model_dump()
-            a.profile.enrich(details)
-            changed = changed or a.profile.model_dump() != before
+            before = a.model_dump()
+            self._enrich_active()
+            changed = changed or a.model_dump() != before
         if changed:
             self.save()
         return changed
@@ -595,18 +645,22 @@ class CompanionService:
         self._hatching = True
         generation = self._generation
         try:
-            base_id = await self._choose_base()
-            if base_id is None:
+            roll = await self._choose_base()
+            if roll is None:
                 if self._egg_still_ready(generation):
                     self.hatch_retry_delayed = True
                 return
+            base_id = roll.base_id
             try:
-                line = await self.poke.line(base_id)
+                line = (await self.poke.line(base_id)).capped(self.dex_ceiling)
             except Exception as exc:  # noqa: BLE001 - keep the egg, retry next tick
                 log.warning("hatch: line fetch failed for base %d (%s)", base_id, exc)
                 if self._egg_still_ready(generation):
                     self.hatch_retry_delayed = True
                 return
+            # The gender decides gender-locked evolutions, so it is rolled before the
+            # overflow can evolve anything. Offline, the route is re-planned later.
+            await self._fetch_details(line.base_id)
             if self._generation != generation or state.active is not None:
                 log.info("hatch: discarded — active subject replaced during fetch")
                 return
@@ -651,6 +705,7 @@ class CompanionService:
                 forms.roll(
                     self._rng.getrandbits(64),
                     line_forms,
+                    forms.factor_forms(line.base_id),
                     forms.collected_line_forms(line.base_id, self.owned_forms()),
                 )
                 if line_forms
@@ -658,6 +713,8 @@ class CompanionService:
             )
 
             self._generation += 1
+            has_growth_boost = self.has_collected_final(line.base_id)
+            state.repeat_hatch_streak = state.repeat_hatch_streak + 1 if has_growth_boost else 0
             state.active = MonState(
                 base_id=line.base_id,
                 current_id=line.base_id,
@@ -673,7 +730,7 @@ class CompanionService:
                 hatched_at=datetime.now(timezone.utc),
                 # Decided on the base line, never the planned final, which would leak
                 # the hidden branch choice.
-                has_growth_boost=self.has_collected_final(line.base_id),
+                has_growth_boost=has_growth_boost,
                 profile=profile,
                 form=form,
                 prayers=state.egg_prayers,
@@ -697,6 +754,8 @@ class CompanionService:
                 line.display_name(line.base_id, state.language), line.base_id, form
             )
             prayers = state.active.prayers.count if state.active.prayers else 0
+            # Before the hatch event, so the pet still shows the hatch.
+            self._settle_incense(roll)
             self._fire_event(
                 "hatch",
                 hatch_text(hatched_name, show_shiny, odds, line.rarity, prayers),
@@ -705,6 +764,7 @@ class CompanionService:
                 species_id=line.base_id,
                 form=form,
                 odds=odds,
+                rarity=line.rarity,
             )
             if overflow > 0:
                 await self._apply_usage(overflow)
@@ -712,45 +772,68 @@ class CompanionService:
         finally:
             self._hatching = False
 
-    async def _choose_base(self) -> int | None:
-        """Weighted pick across every gen 1-5 line start.
+    async def _choose_base(self) -> BaseRoll | None:
+        """Weighted pick across every line start of the selected generations.
 
         Weight is the official capture_rate, so Caterpie (255) is 85x likelier than
         Mewtwo (3) and the legendary group lands near 0.8%. A base whose finals are
         already collected is halved, nudging toward new species without closing off
         re-hatches or shiny hunting. Releasing does not count as collecting.
+
+        Narrowing order: generations, the egg's tier, then pity (uncollected lines
+        only); a burning incense then biases what is left toward its region.
         """
         state = self.state
         tier = state.egg_tier
+        selected = self.hatch_regions
+        incense = self.burning_incense
+        if incense is not None and incense not in selected:
+            incense = None
         try:
             full = await self.poke.base_species_index()
         except Exception:
             full = []
 
         if full:
+            index = [e for e in full if any(r.contains(e.id) for r in selected)]
             # A guaranteed tier narrows candidates first: the capture-rate ceiling is
             # the tier floor, so legendaries are naturally included in "rare or better".
-            index = [e for e in full if tier.includes(e.capture_rate)] if tier else list(full)
+            if tier:
+                index = [e for e in index if tier.includes(e.capture_rate)]
             if not index:
-                log.info("hatch: no candidate for guaranteed tier — egg kept")
+                log.info("hatch: no candidate for the selected generations and tier — egg kept")
                 return None
+            if state.repeat_hatch_streak >= B.REPEAT_HATCH_PITY_THRESHOLD:
+                fresh = [e for e in index if not self.has_collected_final(e.id)]
+                index = fresh or index
             weights = [
                 B.collection_weight(e.capture_rate, self.has_collected_final(e.id)) for e in index
             ]
-            total = sum(weights)
-            r = self._rng.randrange(total)
-            for entry, weight in zip(index, weights):
+            applied: str | None = None
+            if incense is not None:
+                biased = B.incense_weights(weights, [incense.contains(e.id) for e in index])
+                if biased is not None:
+                    weights = biased
+                    applied = incense.key
+            r = self._rng.randrange(sum(weights))
+            for entry, weight in zip(index, weights, strict=True):
                 r -= weight
                 if r < 0:
-                    return entry.id
-            return index[-1].id
+                    return BaseRoll(entry.id, applied)
+            return BaseRoll(index[-1].id, applied)
 
-        # Index endpoint down — reject-sample random ids over the animated range so a
-        # hatch is never permanently blocked on one endpoint. The resulting rarity is
-        # still exact, because `line()` derives it from the real capture_rate.
+        # Index endpoint down — reject-sample random ids over the selected generations so
+        # a hatch is never permanently blocked on one endpoint. The resulting rarity is
+        # still exact, because `line()` derives it from the real capture_rate. Pity needs
+        # the index, so it waits for the next egg.
         log.info("hatch: base index unavailable — REST fallback")
         for _ in range(16):
-            candidate = self._rng.randint(1, B.ANIMATED_SPECIES_MAX)
+            in_region = (
+                incense is not None
+                and self._rng.randrange(100) < B.INCENSE_IN_REGION_SHARE_PERCENT
+            )
+            ids = rest_fallback_ids(selected, incense, in_region=in_region)
+            candidate = ids[self._rng.randrange(len(ids))]
             if candidate == B.DITTO_SPECIES_ID:
                 continue
             base = await self.poke.base_species(candidate)
@@ -759,26 +842,48 @@ class CompanionService:
             if tier is not None and not tier.includes(base.capture_rate):
                 continue
             log.info("hatch: REST fallback picked base %d", base.id)
-            return base.id
+            return BaseRoll(base.id, incense.key if incense is not None else None)
         log.info("hatch: REST fallback exhausted")
         return None
 
-    def _pick_planned_child(self, node: EvoNode, base_id: int) -> EvoNode:
-        """Prefer a branch that still leads to an uncollected final form."""
+    def _settle_incense(self, roll: BaseRoll) -> None:
+        """Spend the incense this hatch was biased by; otherwise it keeps burning."""
+        region = self.burning_incense
+        if region is None:
+            return
+        if roll.incense == region.key:
+            self.state.pending_incense = None
+            return
+        self._announce(
+            "incense_kept",
+            f"No Pokémon from {region.name} could hatch from this egg, so your "
+            f"{region.name} Incense keeps burning for the next hatch.",
+            title="Incense still burning",
+            name=f"{region.name} Incense",
+        )
+
+    def _pick_planned_child(
+        self, node: EvoNode, base_id: int, gender: str | None = None
+    ) -> EvoNode:
+        """Prefer a branch that still leads to an uncollected final form.
+
+        Only branches `gender` can take; callers check there is at least one.
+        """
         collected = set(self.state.collected_finals)
+        allowed = node.children_for(gender)
         fresh = [
             child
-            for child in node.children
+            for child in allowed
             if any(f"{base_id}:{fid}" not in collected for fid in child.final_ids)
         ]
-        pool = fresh or node.children
+        pool = fresh or allowed
         return pool[self._rng.randrange(len(pool))]
 
-    def _evolution_plan(self, root: EvoNode, base_id: int) -> list[int]:
+    def _evolution_plan(self, root: EvoNode, base_id: int, gender: str | None = None) -> list[int]:
         plan = [root.species_id]
         node = root
-        while node.children:
-            node = self._pick_planned_child(node, base_id)
+        while node.children_for(gender):
+            node = self._pick_planned_child(node, base_id, gender)
             plan.append(node.species_id)
         return plan
 
@@ -820,6 +925,7 @@ class CompanionService:
             carry_over = max(0, m.used_at_stage - first_threshold)
             plan = self._evolution_plan(ditto_line.tree, ditto_line.base_id)
             old_rarity = m.rarity
+            disguise_id, disguise_form = m.current_id, m.form
 
             m.base_id = ditto_line.base_id
             m.current_id = ditto_line.base_id
@@ -847,6 +953,10 @@ class CompanionService:
                 shiny=m.is_shiny,
                 species_id=ditto_line.base_id,
                 disguise_name=disguise_name,
+                rarity=old_rarity,
+                from_species_id=disguise_id,
+                from_name=self.form_display_name(disguise_name, disguise_id, disguise_form),
+                from_form=disguise_form,
             )
             self.save()
         finally:
@@ -911,6 +1021,7 @@ class CompanionService:
             shiny=a.is_shiny,
             species_id=final_id,
             form=a.form,
+            rarity=a.rarity,
         )
 
         state.active = None
@@ -963,8 +1074,10 @@ class CompanionService:
             self._loading_line = False
         if self._generation != generation or state.active is None:
             return
-        self.current_line = line
-        self._normalise_evolution_state(line)
+        # Turning a generation off never devolves or re-routes a Pokémon already headed there.
+        a = state.active
+        self.current_line = line.capped(max(self.dex_ceiling, *a.path_ids, *a.planned_path_ids))
+        self._normalise_evolution_state(self.current_line)
         # Assets or a migration may have changed the tree; re-check thresholds.
         await self._apply_usage(0)
 
@@ -977,17 +1090,20 @@ class CompanionService:
         a = self.state.active
         if a is None:
             return
+        gender = a.profile.gender if a.profile else None
         realized_path, realized_node = _longest_valid_path(a.path_ids, line.tree)
         candidate_path, candidate_node = _longest_valid_path(a.planned_path_ids, line.tree)
         can_reuse = (
             candidate_path == a.planned_path_ids
             and candidate_path[: len(realized_path)] == realized_path
-            and not candidate_node.children
+            and not candidate_node.children_for(gender)
+            and gender_allows(gender, candidate_path)
         )
         if can_reuse:
             plan = candidate_path
         else:
-            suffix = self._evolution_plan(realized_node, a.base_id)
+            # Realized evolutions stay, even one the gender could not reach today.
+            suffix = self._evolution_plan(realized_node, a.base_id, gender)
             plan = realized_path + suffix[1:]
         a.path_ids = realized_path
         a.current_id = realized_path[-1]
@@ -1146,6 +1262,7 @@ class CompanionService:
         if self.available_tokens < price:
             raise ValueError("not enough tokens")
         state.spent_tokens += price
+        self._announce_release(state.active)
         # A released Pokémon stays in the Pokédex, but it did not graduate: it adds
         # nothing to collected_finals, so it keeps full hatch odds and gets no boost.
         state.dex.append(self._released_entry(state.active))
@@ -1158,6 +1275,21 @@ class CompanionService:
         state.egg_tier = tier
         state.egg_prefetch_base_id = None
         self.save()
+
+    def _announce_release(self, a: MonState) -> None:
+        """The farewell, with the look shown now: a disguise stays a disguise."""
+        line = self.current_line
+        name = line.display_name(a.current_id, self.state.language) if line else f"#{a.current_id}"
+        name = self.form_display_name(name, a.current_id, a.form)
+        self._announce(
+            "release",
+            f"{name} said goodbye. A new egg has arrived.",
+            name=name,
+            shiny=a.current_is_shiny,
+            species_id=a.current_id,
+            form=a.form,
+            rarity=a.rarity,
+        )
 
     def candy_stage_costs(self) -> list[int]:
         """Remaining stage costs along the apparent path — a disguise looks ordinary."""
@@ -1242,6 +1374,51 @@ class CompanionService:
         self.save()
         return nature
 
+    def burn_incense(self, kind: ItemKind) -> str:
+        """Light a Regional Incense for the next hatch. Returns the burning label."""
+        key = kind.incense_region
+        region = dex_progress.region_by_key(key) if key else None
+        if region is None:
+            raise ValueError(f"{kind.value} is not an incense")
+        if self.item_count(kind) <= 0:
+            raise ValueError(f"no {region.name} Incense")
+        burning = self.burning_incense
+        if burning is not None:
+            raise ValueError(
+                f"{burning.name} Incense is already burning. Only one incense can burn at a time."
+            )
+        if region not in self.hatch_regions:
+            raise ValueError(f"Turn on {region.name} in Settings → Hatch generations to burn it.")
+        self.state.inventory[kind.value] = self.item_count(kind) - 1
+        self.state.pending_incense = region.key
+        if self.state.active is None:
+            # A hatch already rolling ignored the incense: discard it so this egg gets it.
+            self._generation += 1
+        self.save()
+        return f"{region.name} Incense burning"
+
+    def set_hatch_region(self, key: str, enabled: bool) -> None:
+        region = dex_progress.region_by_key(key)
+        if region is None:
+            raise ValueError(f"unknown region {key!r}")
+        if self.prefs is None:
+            return
+        selected = self.hatch_regions
+        if enabled == (region in selected):
+            return
+        if not enabled and len(selected) == 1:
+            raise ValueError("at least one generation must stay selected")
+        if not enabled and region == self.burning_incense:
+            raise ValueError(
+                f"{region.name} Incense is burning: {region.name} stays on until it is spent."
+            )
+        keys = {r.key for r in selected} ^ {region.key}
+        self.prefs.prefs.hatch_regions = [r.key for r in dex_progress.hatch_regions(keys)]
+        self.prefs.save()
+        if self.state.active is None:
+            # A hatch rolling under the old selection is discarded; the egg re-rolls.
+            self._generation += 1
+
     def reset_after_import(self) -> None:
         self.current_line = None
         self.hatch_retry_delayed = False
@@ -1249,7 +1426,7 @@ class CompanionService:
         # An older save arrives unseeded: without this, its completions would never be
         # announced again, and the next restart would silently swallow new ones.
         if not self.state.dex_completions_seeded:
-            dex_progress.seed_completions(self.state)
+            dex_progress.seed_completions(self.state, self.hatch_regions)
             self.store.save()
 
     # ------------------------------------------------------------------
@@ -1343,6 +1520,22 @@ def _is_new_window(previous: str, current: str, kind: str) -> bool:
     if before is None or after is None:
         return True
     return after - before >= NEW_WINDOW_MIN_ADVANCE[kind]
+
+
+def rest_fallback_ids(
+    selected: Sequence[Region], incense: Region | None, *, in_region: bool
+) -> list[int]:
+    """Species ids the REST fallback samples from: the selected generations in dex order.
+
+    With an incense, the in-region flip keeps only its region, the other flip excludes
+    it; when only that region is selected, both flips stay in it.
+    """
+    ids = [sid for r in selected for sid in range(r.first, r.last + 1)]
+    if incense is None:
+        return ids
+    inside = [sid for sid in ids if incense.contains(sid)]
+    outside = [sid for sid in ids if not incense.contains(sid)]
+    return inside if in_region or not outside else outside
 
 
 def _longest_valid_path(ids: list[int], root: EvoNode) -> tuple[list[int], EvoNode]:

@@ -11,6 +11,12 @@ COPY frontend/src ./src
 RUN npm run build
 
 
+# ---------- Node for LAN battles ----------
+# Only the binary is copied: it runs the battle simulator, which is downloaded at runtime
+# (pinned and hash-checked, see app/battle_engine.py), never bundled.
+FROM node:24.24.0-bookworm-slim AS node
+
+
 # ---------- stage 2: runtime ----------
 FROM python:3.12-slim AS runtime
 
@@ -29,6 +35,7 @@ RUN pip install --no-cache-dir \
       "httpx==0.28.1" \
       "pydantic==2.13.4"
 
+COPY --from=node /usr/local/bin/node /usr/local/bin/node
 COPY backend/app ./app
 COPY --from=frontend /build/dist ./static
 

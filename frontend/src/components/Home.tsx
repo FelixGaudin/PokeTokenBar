@@ -10,6 +10,10 @@ import {
   TypeBadges,
 } from "./Primitives";
 import { api } from "../lib/api";
+import { ART_BOX, cardView } from "./Celebration";
+import type { Celebrations } from "./Celebration";
+import { EGG } from "../lib/celebration";
+import type { Concealment, Look } from "../lib/celebration";
 import type { MeterTone } from "./Primitives";
 import { Recap } from "./Recap";
 import {
@@ -84,15 +88,79 @@ function GrowthMeter({
   );
 }
 
+/** The art box: the look before the next reveal, or nothing while a sequence plays over it. */
+function CompanionArt({
+  look,
+  celebrations,
+  name,
+  dexId,
+  onOpenDexEntry,
+}: {
+  look: Look;
+  celebrations: Celebrations;
+  name: string | null;
+  dexId: number | null;
+  onOpenDexEntry: (speciesId: number) => void;
+}) {
+  const playing = celebrations.playing !== null;
+  const egg = look.speciesId === null;
+  return (
+    <div
+      ref={celebrations.viewer}
+      className={`companion__art ${egg && !playing ? "companion__art--egg" : ""}`}
+      aria-hidden={egg || playing ? "true" : undefined}
+    >
+      {playing ? null : look.speciesId === null ? (
+        "🥚"
+      ) : (
+        <DexLink speciesId={dexId} onOpen={onOpenDexEntry} name={name} className="companion__link">
+          <Sprite
+            speciesId={look.speciesId}
+            shiny={look.shiny}
+            form={look.form}
+            back={look.back}
+            size={ART_BOX}
+            alt={name ?? ""}
+          />
+        </DexLink>
+      )}
+    </div>
+  );
+}
+
+/** Stands in for the info column until the reveal. */
+function ConcealedCaption({ hidden }: { hidden: Concealment }) {
+  return (
+    <div className="companion__caption">
+      {hidden.kind === "egg" ? (
+        <span className="companion__imminent">About to hatch!</span>
+      ) : (
+        <>
+          <h2 className="companion__name">{hidden.name}</h2>
+          <RarityBadge rarity={hidden.rarity} />
+        </>
+      )}
+    </div>
+  );
+}
+
 function CompanionCard({
   state,
+  celebrations,
   onOpenDexEntry,
 }: {
   state: StateView;
+  celebrations: Celebrations;
   onOpenDexEntry: (speciesId: number) => void;
 }) {
   const { companion } = state;
   const active = companion.active;
+  const current: Look = active
+    ? { speciesId: active.species_id, shiny: active.is_shiny, form: active.form, back: companion.faces_back }
+    : EGG;
+  const { look, hidden } = cardView(celebrations, current);
+  // Hidden until the reveal: the name, the info column, the evolution line and the dex link.
+  const infoClass = `companion__info ${hidden ? "is-concealed" : ""}`;
   const speciesId = active?.species_id ?? null;
   // Types come from the PokéAPI details. Same id as the sprite, so a disguised Ditto
   // shows its disguise's types.
@@ -114,15 +182,24 @@ function CompanionCard({
     companion.just_graduated,
   );
 
+  const incenseTag = companion.burning_incense && (
+    <span className="tag">🪔 {companion.burning_incense}</span>
+  );
+
   if (!active) {
     const egg = companion.egg;
     return (
       <Panel className="companion companion--egg">
         <div className="companion__body">
-          <div className="companion__art companion__art--egg" aria-hidden="true">
-            🥚
-          </div>
-          <div className="companion__info">
+          <CompanionArt
+            look={look}
+            celebrations={celebrations}
+            name={null}
+            dexId={null}
+            onOpenDexEntry={onOpenDexEntry}
+          />
+          <div className={infoClass}>
+            {hidden && <ConcealedCaption hidden={hidden} />}
             <div className="companion__nameRow">
               <h2 className="companion__name">Egg</h2>
               {egg.guaranteed_tier && (
@@ -130,6 +207,7 @@ function CompanionCard({
                   {egg.guaranteed_tier}+ guaranteed
                 </span>
               )}
+              {incenseTag}
             </div>
             <p className="companion__stage">Incubating</p>
             <GrowthMeter
@@ -171,30 +249,22 @@ function CompanionCard({
   return (
     <Panel className={`companion companion--${companion.display_state}`}>
       <div className="companion__body">
-        <div className="companion__art">
-          <DexLink
-            speciesId={dexLink(active.species_id)}
-            onOpen={onOpenDexEntry}
-            name={active.name}
-            className="companion__link"
-          >
-            <Sprite
-              speciesId={active.species_id}
-              shiny={active.is_shiny}
-              form={active.form}
-              back={companion.faces_back}
-              size={120}
-              alt={active.name}
-            />
-          </DexLink>
-        </div>
-        <div className="companion__info">
+        <CompanionArt
+          look={look}
+          celebrations={celebrations}
+          name={hidden ? null : active.name}
+          dexId={hidden || look.speciesId === null ? null : dexLink(look.speciesId)}
+          onOpenDexEntry={onOpenDexEntry}
+        />
+        <div className={infoClass}>
+          {hidden && <ConcealedCaption hidden={hidden} />}
           <div className="companion__nameRow">
             <h2 className="companion__name">{active.name}</h2>
             {active.level !== null && <span className="home__level">Lv. {active.level}</span>}
             <RarityBadge rarity={active.rarity} />
             {active.is_shiny && <ShinyBadge />}
             {active.nature_label && <span className="nature">{active.nature_label}</span>}
+            {incenseTag}
           </div>
           {types?.id === active.species_id && types.types.length > 0 && (
             <>
@@ -233,7 +303,7 @@ function CompanionCard({
       </div>
 
       {active.chain.length > 1 && (
-        <div className="chain" aria-label="Evolution line">
+        <div className={`chain ${hidden ? "is-concealed" : ""}`} aria-label="Evolution line">
           {active.chain.map((slot, index) => (
             <div key={index} className="chain__item">
               {index > 0 && <span className="chain__arrow" aria-hidden="true">→</span>}
@@ -846,9 +916,11 @@ function LocalBlock({ state }: { state: StateView }) {
 
 export function Home({
   state,
+  celebrations,
   onOpenDexEntry,
 }: {
   state: StateView;
+  celebrations: Celebrations;
   onOpenDexEntry: (speciesId: number) => void;
 }) {
   const [view, setView] = useState<"home" | "recap">("home");
@@ -858,7 +930,7 @@ export function Home({
 
   return (
     <div className="stack">
-      <CompanionCard state={state} onOpenDexEntry={onOpenDexEntry} />
+      <CompanionCard state={state} celebrations={celebrations} onOpenDexEntry={onOpenDexEntry} />
       <TokenStats state={state} onRecap={() => setView("recap")} />
       <Limits state={state} />
     </div>

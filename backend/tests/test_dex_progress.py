@@ -38,20 +38,22 @@ def entry(chain, *, shiny=False, form=None, released=False, n=0):
 
 def test_region_boundaries_map_to_the_expected_region():
     cases = {1: "kanto", 151: "kanto", 152: "johto", 251: "johto", 252: "hoenn", 386: "hoenn",
-             387: "sinnoh", 493: "sinnoh", 494: "unova", 649: "unova"}
+             387: "sinnoh", 493: "sinnoh", 494: "unova", 649: "unova", 650: "kalos",
+             721: "kalos", 722: "alola", 809: "alola", 810: "galar", 905: "galar",
+             906: "paldea", 1025: "paldea"}
     for species_id, key in cases.items():
         assert D.region_for(species_id).key == key
 
 
-def test_no_region_outside_gen_1_to_5():
-    for species_id in (0, -5, 650, 10_000):
+def test_no_region_outside_gen_1_to_9():
+    for species_id in (0, -5, 1026, 10_000):
         assert D.region_for(species_id) is None
 
 
 def test_region_totals_and_ranges():
-    assert [r.total for r in D.REGIONS] == [151, 100, 135, 107, 156]
-    assert sum(r.total for r in D.REGIONS) == D.NATIONAL.total == 649
-    assert D.REGIONS[0].first == 1 and D.REGIONS[-1].last == 649
+    assert [r.total for r in D.REGIONS] == [151, 100, 135, 107, 156, 72, 88, 96, 120]
+    assert sum(r.total for r in D.REGIONS) == D.national(1025).total == 1025
+    assert D.REGIONS[0].first == 1 and D.REGIONS[-1].last == B.SUPPORTED_SPECIES_MAX
     for a, b in zip(D.REGIONS, D.REGIONS[1:], strict=False):
         assert a.last + 1 == b.first
 
@@ -100,7 +102,7 @@ def test_national_badges_need_every_species():
     every = owned(*range(1, 650))
     got = keys(D.earned_badges(every, 0))
     assert "national" in got and "nationalShiny" not in got
-    assert all(f"region.{r.key}" in got for r in D.REGIONS)
+    assert all(f"region.{r.key}" in got for r in D.DEFAULT_HATCH_REGIONS)
     shiny = keys(D.earned_badges(owned(*range(1, 650), shiny=True), 0))
     assert shiny[-2:] == ["national", "nationalShiny"]
 
@@ -155,7 +157,7 @@ def test_forms_count_unown_letters_without_inflating_species():
     assert "unown" in keys(D.state_badges(state))
     johto, hoenn = D.region_completions(D.owned_species(state))[1:3]
     assert (johto.owned, hoenn.owned) == (1, 1)
-    assert D.completion(D.NATIONAL, D.owned_species(state)).owned == 2
+    assert D.completion(D.national(649), D.owned_species(state)).owned == 2
 
 
 # ---------------------------------------------------------------- announcing

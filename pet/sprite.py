@@ -6,7 +6,8 @@ Two things here are less obvious than they look:
   Ferrothorn's are 48x40 — while the static PNG fallbacks are a uniform 96x96. Fitting
   each sprite to the window box would make species visibly jump in size, so everything
   is scaled by one factor against a nominal 96px box and anchored to a common ground
-  line instead.
+  line instead. Only a larger canvas (Showdown's Gigantamax renders, up to ~216px) is
+  fitted into the box, since it would otherwise overflow the window.
 * Pixel art must be scaled with NEAREST. Bilinear turns it to mush at 192px.
 """
 
@@ -156,7 +157,7 @@ class Sprite:
             return cached
 
         source = self.frame()
-        factor = size / NOMINAL
+        factor = size / max(NOMINAL, source.get_width(), source.get_height())
         width = max(1, round(source.get_width() * factor))
         height = max(1, round(source.get_height() * factor))
         scaled = source.scale_simple(width, height, GdkPixbuf.InterpType.NEAREST)

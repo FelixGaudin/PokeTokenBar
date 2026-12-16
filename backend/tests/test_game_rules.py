@@ -584,11 +584,13 @@ UNOWN = forms.forms_of(forms.UNOWN_SPECIES_ID)
 
 
 def test_uncollected_forms_weigh_two_until_collected():
-    rolls = [forms.roll(r, UNOWN, set()) for r in range(56)]
+    rolls = [forms.roll(r, UNOWN, set(), set()) for r in range(56)]
     assert rolls[:4] == ["a", "a", "b", "b"] and rolls[-2:] == ["question", "question"]
-    assert forms.roll(56, UNOWN, set()) == "a"
-    assert [forms.roll(r, UNOWN, set(UNOWN)) for r in range(28)] == UNOWN
-    assert [forms.roll(r, ["land", "sky"], {"land"}) for r in range(3)] == ["land", "sky", "sky"]
+    assert forms.roll(56, UNOWN, set(), set()) == "a"
+    assert [forms.roll(r, UNOWN, set(), set(UNOWN)) for r in range(28)] == UNOWN
+    assert [forms.roll(r, ["land", "sky"], set(), {"land"}) for r in range(3)] == [
+        "land", "sky", "sky"
+    ]
 
 
 def test_a_form_belongs_to_the_line_and_resolves_per_species():
@@ -598,7 +600,8 @@ def test_a_form_belongs_to_the_line_and_resolves_per_species():
     assert forms.resolve(420, "sunshine") is None and forms.resolve(421, "sunshine") == "sunshine"
     # Mothim keeps a single appearance whatever the Burmy was.
     assert forms.resolve(414, "sandy") is None and forms.resolve(413, "sandy") == "sandy"
-    assert forms.line_forms(1) == [] and forms.resolve_line(1, "sky") is None
+    # Pidgey's line has a single look.
+    assert forms.line_forms(16) == [] and forms.resolve_line(16, "sky") is None
     # Records from before a line had forms read as its default: old Unown saves keep A.
     assert forms.resolve_line(201, None) == "a"
     assert forms.resolve_line(479, "future-form") == "normal"
@@ -616,7 +619,7 @@ def test_form_names_and_sprites():
     assert forms.display_name("Shaymin", 492, "sky", "Sky Forme") == "Shaymin [Sky Forme]"
     assert forms.display_name("Shaymin", 492, "land", "Land Forme") == "Shaymin"
     assert forms.display_name("Shaymin", 492, "sky") == "Shaymin"
-    assert forms.display_name("Pikachu", 25, "b") == "Pikachu"
+    assert forms.display_name("Pidgey", 16, "b") == "Pidgey"
     assert forms.sprite_name(201, "a") == "201"
     assert forms.sprite_name(201, "question") == "201-question"
     # Forms that are separate PokéAPI varieties keep their static PNG under that id.
@@ -636,7 +639,7 @@ def test_form_labels_prefer_the_cached_localized_name():
     # Castform, Rotom, Kyurem and Genesect have no official name for their usual look.
     assert forms.label(479, "normal", "de", names.get) == "Normalform"
     assert forms.label(479, "normal", "it", names.get) == "Normal Form"
-    assert forms.label(25, None, "en", names.get) is None
+    assert forms.label(16, None, "en", names.get) is None
 
 
 def test_saves_written_before_other_species_had_forms_still_load(tmp_path):
@@ -701,6 +704,187 @@ async def test_a_revealed_ditto_drops_the_disguises_form(tmp_path):
     assert svc.state.active.ditto_disguise == 412 and svc.state.active.form is not None
     await feed(svc, 1_000 + B.EGG_HATCH_THRESHOLD + B.phase_threshold(Rarity.COMMON, 2, 0))
     assert svc.state.active.ditto_revealed and svc.state.active.form is None
+
+
+# ---------------------------------------------------------------- gigantamax
+
+
+GIGANTAMAX_BASES = {
+    1: 3, 4: 6, 7: 9, 10: 12, 172: 25, 52: 52, 66: 68, 92: 94, 98: 99, 131: 131, 133: 133,
+    446: 143, 568: 569,
+}
+
+
+def charmander_line() -> EvoLine:
+    names = {4: {"en": "Charmander"}, 5: {"en": "Charmeleon"}, 6: {"en": "Charizard"}}
+    return EvoLine(4, EvoNode(4, [EvoNode(5, [EvoNode(6)])]), Rarity.RARE, names)
+
+
+class RecordingRNG(NoDisguiseRNG):
+    """Keeps the 64-bit draws: a hatch spends one on the profile, then one on the form."""
+
+    def __init__(self, seed: int) -> None:
+        self.draws: list[int] = []
+        super().__init__(seed)
+
+    def getrandbits(self, k: int) -> int:
+        bits = super().getrandbits(k)
+        if k == 64:
+            self.draws.append(bits)
+        return bits
+
+
+def test_gigantamax_is_a_factor_of_thirteen_lines():
+    assert len(forms.CATALOG) == 36, "23 species with regular forms + 13 Gigantamax species"
+    assert not any(entries[0].is_factor for entries in forms.CATALOG.values())
+    factor_species = sorted(
+        s for s, entries in forms.CATALOG.items() if any(e.is_factor for e in entries)
+    )
+    assert factor_species == sorted(GIGANTAMAX_BASES.values())
+    for species in factor_species:
+        normal, gmax = forms.CATALOG[species]
+        assert (normal.form, normal.form_id, normal.is_factor) == ("normal", species, False)
+        assert (gmax.form, gmax.showdown, gmax.app_label) == ("gmax", True, "Gigantamax Form")
+        assert 10195 <= (gmax.pokemon_id or 0) <= 10207 and 10364 <= gmax.form_id <= 10376
+    # Hatch bases are the species without `evolves_from`; Meowth, Lapras and Eevee are their own.
+    for base, species in GIGANTAMAX_BASES.items():
+        assert forms.form_species(base) == [species]
+        assert forms.line_forms(base) == ["normal", "gmax"]
+        assert forms.factor_forms(base) == {"gmax"}
+    assert forms.factor_forms(412) == set(), "Cloaks are regular forms"
+
+
+def test_gigantamax_shows_only_on_the_species_that_has_it():
+    assert forms.resolve(4, "gmax") is None and forms.resolve(5, "gmax") is None
+    assert forms.resolve(6, "gmax") == "gmax" and forms.resolve(6, None) == "normal"
+    assert forms.resolve_line(4, None) == "normal"
+    assert forms.resolve_line(4, "sky") == "normal", "another line's form falls back"
+    # Pichu -> Pikachu (Gigantamax) -> Raichu (single look).
+    assert forms.resolve(172, "gmax") is None and forms.resolve(25, "gmax") == "gmax"
+    assert forms.resolve(26, "gmax") is None
+    assert forms.sprite_name(6, "normal") == "6", "the default keeps plain names"
+    assert forms.sprite_name(4, "gmax") == "4"
+    assert forms.static_sprite_name(6, "gmax") == "10196"
+
+
+def test_gigantamax_odds_favor_it_while_it_is_uncollected():
+    line = ["normal", "gmax"]
+    for collected, n in ((set(), 8), ({"normal"}, 8), ({"gmax"}, 16), ({"normal", "gmax"}, 16)):
+        hits = [r for r in range(1600) if forms.roll(r, line, {"gmax"}, collected) == "gmax"]
+        assert len(hits) == 1600 // n and all(r % n == 0 for r in hits), collected
+    # Without the factor flag the same two forms would get the 2:1 weighting.
+    assert sum(forms.roll(r, line, set(), {"normal"}) == "gmax" for r in range(1600)) > 1000
+
+
+def test_a_factor_miss_leaves_the_remaining_bits_to_the_regular_forms():
+    abx = ["a", "b", "x"]
+    # Uncollected x: a miss (r % 8 != 0) passes r // 8 to the 2-and-2 draw among a and b.
+    assert forms.roll(1, abx, {"x"}, set()) == "a"
+    assert forms.roll(8 * 2 + 1, abx, {"x"}, set()) == "b"
+    assert forms.roll(8 * 3 + 5, abx, {"x"}, set()) == "b"
+    assert forms.roll(8 * 2, abx, {"x"}, set()) == "x"
+    # Collected x: 8 now misses and 16 hits; a miss passes r // 16.
+    assert forms.roll(8, abx, {"x"}, {"x"}) == "a"
+    assert forms.roll(16, abx, {"x"}, {"x"}) == "x"
+    assert forms.roll(16 * 2 + 1, abx, {"x"}, {"x"}) == "b"
+    # Hits pick among several factors; one missing factor keeps 1 in 8.
+    assert forms.roll(0, ["a", "x", "y"], {"x", "y"}, {"x"}) == "x"
+    assert forms.roll(8, ["a", "x", "y"], {"x", "y"}, {"x"}) == "y"
+    # Lines without factors keep their former draw.
+    assert forms.roll(5, ["plant", "sandy", "trash"], set(), set()) == "trash"
+    assert forms.roll(2, ["plant", "sandy", "trash"], set(), set()) == "sandy"
+
+
+async def test_a_hatch_draws_gigantamax_once_with_collection_odds(tmp_path):
+    owned = DexEntry(base_id=4, final_id=6, chain_order=[4, 5, 6], form="gmax")
+    for dex, n in (([], 8), ([owned], 16)):
+        outcomes = set()
+        for seed in range(1, 65):
+            rng = RecordingRNG(seed)
+            folder = tmp_path / f"{n}-{seed}"
+            folder.mkdir()
+            svc = make(folder, {4: charmander_line()}, index=[BaseSpecies(4, 45)], rng=rng)
+            svc.state.dex = [e.model_copy() for e in dex]
+            await feed(svc, 1_000)
+            await feed(svc, 1_000 + B.EGG_HATCH_THRESHOLD)
+            _, form_draw = rng.draws  # the profile, then exactly one draw for the form
+            expected = "gmax" if form_draw % n == 0 else "normal"
+            assert svc.state.active.form == expected, (n, seed)
+            outcomes.add(expected)
+        assert outcomes == {"normal", "gmax"}, f"1 in {n}: the seeds cover a hit and a miss"
+
+
+async def test_a_formless_hatch_spends_no_form_draw(tmp_path):
+    rng = RecordingRNG(5)
+    pidgey = EvoLine(16, EvoNode(16, [EvoNode(17)]), Rarity.COMMON, {16: {"en": "Pidgey"}})
+    svc = make(tmp_path, {16: pidgey}, index=[BaseSpecies(16, 255)], rng=rng)
+    await feed(svc, 1_000)
+    await feed(svc, 1_000 + B.EGG_HATCH_THRESHOLD)
+    assert svc.state.active.form is None and len(rng.draws) == 1
+
+
+def test_gigantamax_is_named_by_the_app():
+    names: dict[int, dict[str, str]] = {}
+    assert forms.label(6, "gmax", "en", names.get) == "Gigantamax Form"
+    assert forms.label(6, "gmax", "fr", names.get) == "Gigantamax Form"
+    # PokéAPI's default Charizard form has no name.
+    assert forms.label(6, "normal", "en", names.get) == "Normal Form"
+    assert forms.name_resource(6, "gmax") is None, "no PokéAPI fetch for an app label"
+    assert forms.name_resource(6, "normal") is None and forms.name_resources(6) == []
+    assert forms.display_name("Charizard", 6, "gmax", "Gigantamax Form") == (
+        "Charizard [Gigantamax Form]"
+    )
+    assert forms.display_name("Charizard", 6, "normal", "Normal Form") == "Charizard"
+    assert forms.display_name("Charmander", 4, "gmax", None) == "Charmander"
+
+
+async def test_gigantamax_shows_in_the_names_only_where_it_shows(tmp_path):
+    svc = make(tmp_path, {4: charmander_line()}, index=[BaseSpecies(4, 45)])
+    await feed(svc, 1_000)
+    await feed(svc, 1_000 + B.EGG_HATCH_THRESHOLD)
+    svc.state.active.form = "gmax"
+    total = 1_000 + B.EGG_HATCH_THRESHOLD
+    for stage, name in ((0, "Charmeleon"), (1, "Charizard [Gigantamax Form]")):
+        total += B.phase_threshold(Rarity.RARE, 3, stage)
+        await feed(svc, total)
+        assert svc.just_evolved_to == name
+    total += B.phase_threshold(Rarity.RARE, 3, 2)
+    await feed(svc, total)
+    assert svc.just_graduated == "Charizard [Gigantamax Form]"
+    assert svc.state.dex[0].form == "gmax"
+
+
+def test_gigantamax_individuals_survive_saves_and_fill_their_dex_slot(tmp_path):
+    path = tmp_path / "state.json"
+    store = StateStore(path)
+    store.state.dex = [
+        DexEntry(base_id=4, final_id=6, chain_order=[4, 5, 6], is_shiny=True, form="gmax"),
+        DexEntry(base_id=172, final_id=26, chain_order=[172, 25, 26], form="gmax"),
+    ]
+    store.state.active = MonState(
+        base_id=446, current_id=143, path_ids=[446, 143], stage_index=1, total_forms=2, form="gmax"
+    )
+    store.save()
+    restored = StateStore(path).state
+    assert [e.form for e in restored.dex] == ["gmax", "gmax"]
+    assert restored.active.form == "gmax"
+    # Pikachu was Gigantamax on the way; Raichu has a single look.
+    assert {
+        pair for pair in CompanionService(StateStore(path), StubPoke({})).owned_forms()
+        if pair[0] in (6, 25, 26, 143)
+    } == {(6, "gmax"), (25, "gmax"), (143, "gmax")}
+
+
+def test_saves_from_before_gigantamax_keep_the_usual_look(tmp_path):
+    path = tmp_path / "state.json"
+    path.write_text(
+        '{"active": {"base_id": 4, "current_id": 6, "path_ids": [4, 5, 6], "stage_index": 2},'
+        ' "dex": [{"base_id": 172, "final_id": 25, "chain_order": [172, 25]},'
+        '         {"base_id": 16, "final_id": 18, "chain_order": [16, 17, 18]}]}'
+    )
+    state = StateStore(path).state
+    assert state.active.form == "normal"
+    assert [e.form for e in state.dex] == ["normal", None]
 
 
 def test_a_jittering_reset_marker_does_not_regrant():

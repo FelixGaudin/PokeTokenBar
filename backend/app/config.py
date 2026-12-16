@@ -42,6 +42,8 @@ class Settings:
     # Extra accounts: listed `label=path` entries, plus `.claude-*` folders found here.
     account_dirs: str | None = field(default=None)
     accounts_root: Path | None = field(default=None)
+    # Daily models.dev download for Claude prices pricing.TABLE does not list yet.
+    price_catalog_enabled: bool = field(default=True)
 
     @property
     def state_file(self) -> Path:
@@ -58,6 +60,10 @@ class Settings:
     @property
     def preferences_file(self) -> Path:
         return self.data_dir / "preferences.json"
+
+    @property
+    def price_catalog_file(self) -> Path:
+        return self.cache_dir / "model-prices.json"
 
 
 def load_settings() -> Settings:
@@ -90,6 +96,7 @@ def load_settings() -> Settings:
         default_claude_json=_optional_path(os.environ.get("PTB_DEFAULT_CLAUDE_JSON")),
         account_dirs=os.environ.get("PTB_CLAUDE_ACCOUNT_DIRS"),
         accounts_root=_optional_path(os.environ.get("PTB_CLAUDE_ACCOUNTS_ROOT")),
+        price_catalog_enabled=_bool(os.environ.get("PTB_PRICE_CATALOG_ENABLED"), True),
     )
 
 

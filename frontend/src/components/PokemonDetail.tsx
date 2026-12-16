@@ -2,10 +2,11 @@ import { useEffect, useState } from "react";
 import { api } from "../lib/api";
 import { titleCase } from "../lib/format";
 import { STAT_LABELS, UNOWN_ID, collectedForms, moveMethodsText, slugLabel } from "../lib/dex";
-import { Meter, Sprite, TypeBadges } from "./Primitives";
+import { DexLink, Meter, Sprite, TypeBadges } from "./Primitives";
 import type {
   DexEntryView,
   DexSpeciesView,
+  EvolutionLineView,
   IndividualView,
   PokemonDetailView,
   StatView,
@@ -44,14 +45,19 @@ function individualLabel(ind: IndividualView, n: number, lang: string): string {
 export function PokemonDetail({
   species,
   entries,
+  dexIds,
   language,
   onBack,
+  onOpen,
 }: {
   species: DexSpeciesView;
   /** The catch log, used to guess the appearance before the individuals arrive. */
   entries: DexEntryView[];
+  /** Species with a Pokédex page, which the evolution line links to. */
+  dexIds: Set<number>;
   language: string;
   onBack: () => void;
+  onOpen: (speciesId: number) => void;
 }) {
   const isUnown = species.species_id === UNOWN_ID;
   const forms = species.forms;
@@ -105,6 +111,12 @@ export function PokemonDetail({
   const name =
     shownForm && (isUnown || alternate) ? `${species.name} [${shownForm.label}]` : species.name;
   const rarity = data?.rarity ?? species.rarity;
+  // Without an individual, the line of one that went through this species in the shown look.
+  const evolution = individual
+    ? individual.evolution
+    : (data?.evolutions.find(
+        (l) => l.shown_form === spriteForm && l.is_shiny === displayedShiny,
+      ) ?? null);
 
   const chooseForm = (form: string) => {
     setSelectedForm(selectedForm === form ? null : form);
@@ -219,6 +231,16 @@ export function PokemonDetail({
           data={current.data}
           individuals={individuals}
           individual={individual}
+          evolution={
+            evolution && (
+              <EvolutionCard
+                line={evolution}
+                speciesId={species.species_id}
+                dexIds={dexIds}
+                onOpen={onOpen}
+              />
+            )
+          }
           language={language}
           onSelect={setSelectedId}
         />
@@ -231,12 +253,14 @@ function DetailBody({
   data,
   individuals,
   individual,
+  evolution,
   language,
   onSelect,
 }: {
   data: PokemonDetailView;
   individuals: IndividualView[];
   individual: IndividualView | null;
+  evolution: React.ReactNode;
   language: string;
   onSelect: (id: string) => void;
 }) {
@@ -257,6 +281,7 @@ function DetailBody({
       {individuals.length === 0 && (
         <p className="pd__reference">Collected appearance · species reference</p>
       )}
+      {evolution}
 
       {individual ? (
         <div className="pd__card">
@@ -340,6 +365,67 @@ function DetailBody({
         </ul>
       </div>
     </>
+  );
+}
+
+/** The stages an individual went through; the one being raised shows the Home card's line. */
+function EvolutionCard({
+  line,
+  speciesId,
+  dexIds,
+  onOpen,
+}: {
+  line: EvolutionLineView;
+  speciesId: number;
+  dexIds: Set<number>;
+  onOpen: (speciesId: number) => void;
+}) {
+  return (
+    <div className="pd__card">
+      <h3 className="pd__title">Evolution</h3>
+      <div className="chain pd__chain" aria-label="Evolution line">
+        {line.stages.map((slot, index) => (
+          <div key={index} className="chain__item">
+            {index > 0 && (
+              <span className="chain__arrow" aria-hidden="true">
+                →
+              </span>
+            )}
+            <DexLink
+              // This page's own species would reopen the page already shown.
+              speciesId={
+                slot.species_id !== null &&
+                slot.species_id !== speciesId &&
+                dexIds.has(slot.species_id)
+                  ? slot.species_id
+                  : null
+              }
+              onOpen={onOpen}
+              name={slot.name}
+              className={`chain__slot ${slot.is_current ? "chain__slot--current" : ""} ${
+                slot.mystery ? "chain__slot--mystery" : ""
+              }`}
+            >
+              {slot.species_id !== null ? (
+                <Sprite
+                  speciesId={slot.species_id}
+                  shiny={line.is_shiny}
+                  form={line.form}
+                  animated={false}
+                  size={52}
+                  alt=""
+                />
+              ) : (
+                <span className="chain__unknown" aria-hidden="true">
+                  ?
+                </span>
+              )}
+              <span className="chain__name">{slot.name ?? "???"}</span>
+            </DexLink>
+          </div>
+        ))}
+      </div>
+    </div>
   );
 }
 

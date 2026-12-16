@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import NamedTuple
 
 import httpx
 
 from . import forms
-from .balance import has_animated_sprite
+from .balance import DITTO_SPECIES_ID, has_animated_sprite
+from .state import MonState
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +29,32 @@ class SpriteUnavailable(Exception):
     def __init__(self, transient: bool) -> None:
         super().__init__("sprite temporarily unavailable" if transient else "sprite missing")
         self.transient = transient
+
+
+class WarmUp(NamedTuple):
+    animated: bool
+    shiny: bool
+    back: bool
+
+
+def upcoming_species(mon: MonState) -> list[int]:
+    """Species the raised Pokémon can still become. The branch is fixed at hatch; an
+    unrevealed disguise becomes Ditto instead. Only warms the cache, never shown."""
+    if mon.ditto_disguise is not None and not mon.ditto_revealed:
+        return [DITTO_SPECIES_ID]
+    return list(mon.planned_path_ids[mon.stage_index + 1 :])
+
+
+def warm_up_requests(shiny: bool) -> list[WarmUp]:
+    """Every picture an upcoming species may need: front and back (sulking or the back
+    view can turn it at any time), animated and static, plain too for a shiny (its
+    fallback)."""
+    return [
+        WarmUp(animated, variant, back)
+        for back in (False, True)
+        for variant in ((True, False) if shiny else (False,))
+        for animated in (True, False)
+    ]
 
 
 class SpriteStore:
@@ -62,8 +90,8 @@ class SpriteStore:
         # back/ goes before shiny/ in the repository layout.
         variant = ("back/" if back else "") + ("shiny/" if shiny else "")
         if animated:
-            folder = f"{SPRITE_BASE}/versions/generation-v/black-white/animated/{variant}"
-            return f"{folder}{forms.sprite_name(species_id, form)}.gif"
+            folder, name = forms.animated_asset(species_id, form)
+            return f"{SPRITE_BASE}/{folder}{variant}{name}.gif"
         return f"{SPRITE_BASE}/{variant}{forms.static_sprite_name(species_id, form)}.png"
 
     async def pokemon(
@@ -108,6 +136,29 @@ class SpriteStore:
         media = "image/gif" if animated else "image/png"
         url = self._sprite_url(species_id, animated=animated, shiny=shiny, form=form, back=back)
         return await self._fetch_cached(client, self.cache_dir / f"{key}.{ext}", url, media)
+
+    async def prefetch(
+        self,
+        client: httpx.AsyncClient,
+        species_id: int,
+        *,
+        animated: bool,
+        shiny: bool,
+        form: str | None = None,
+        back: bool = False,
+    ) -> None:
+        """Put one picture on disk ahead of an evolution. Cheap once it is there; a 404 is
+        remembered and any other failure is left for the next warm-up."""
+        if animated and not has_animated_sprite(species_id):
+            return
+        key = self.cache_key(species_id, animated=animated, shiny=shiny, form=form, back=back)
+        path = self.cache_dir / f"{key}.{'gif' if animated else 'png'}"
+        if path.exists():
+            return
+        try:
+            await self._variant(client, species_id, animated, shiny, form, back)
+        except SpriteUnavailable:
+            pass
 
     async def item(self, client: httpx.AsyncClient, name: str) -> tuple[bytes, str]:
         safe = "".join(ch for ch in name if ch.isalnum() or ch in "-_")

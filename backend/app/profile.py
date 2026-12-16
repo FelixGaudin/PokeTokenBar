@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from pydantic import BaseModel, Field
@@ -46,6 +47,24 @@ NATURE_MODIFIERS: dict[str, tuple[str, str]] = {
     "sassy": ("special-defense", "speed"),
     "careful": ("special-defense", "special-attack"),
 }
+
+
+# Species only one gender can evolve into: Wormadam, Mothim, Vespiquen, Gallade, Froslass,
+# Salazzle. Meowstic, Oinkologne and Basculegion take both genders, so they are not here.
+EVOLUTION_GENDER_LOCKS: dict[int, str] = {
+    413: "female",
+    414: "male",
+    416: "female",
+    475: "male",
+    478: "female",
+    758: "female",
+}
+
+
+def gender_allows(gender: str | None, path: Iterable[int]) -> bool:
+    """Whether an individual of `gender` (None = not rolled yet) can follow the path."""
+    required = next((EVOLUTION_GENDER_LOCKS[s] for s in path if s in EVOLUTION_GENDER_LOCKS), None)
+    return gender is None or required is None or required == gender
 
 
 class SplitMix64:

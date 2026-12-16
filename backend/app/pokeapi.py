@@ -16,8 +16,8 @@ from typing import Any
 
 import httpx
 
-from .balance import ANIMATED_SPECIES_MAX, DITTO_SPECIES_ID, Rarity, has_animated_sprite
-from .profile import Ability, LearnMethod, MoveInfo, PokemonDetails
+from .balance import DITTO_SPECIES_ID, SUPPORTED_SPECIES_MAX, Rarity
+from .profile import Ability, LearnMethod, MoveInfo, PokemonDetails, gender_allows
 
 log = logging.getLogger(__name__)
 
@@ -45,6 +45,27 @@ DETAILS_TTL = 30 * 86_400
 FORM_NAMES_TTL = 30 * 86_400
 # Moves are read from one version group so level-up tables are consistent.
 MOVE_VERSION_GROUP = "black-2-white-2"
+# Species after Gen 5 have no Black 2/White 2 learnset: the first of these they appear in
+# is used instead, in release order, so each learns its debut games' moves.
+LATER_MOVE_VERSION_GROUPS = (
+    "x-y",
+    "omega-ruby-alpha-sapphire",
+    "sun-moon",
+    "ultra-sun-ultra-moon",
+    "lets-go-pikachu-lets-go-eevee",
+    "sword-shield",
+    "legends-arceus",
+    "scarlet-violet",
+)
+
+
+def _move_version_group(raw_moves: list[dict[str, Any]]) -> str | None:
+    present = {
+        (d.get("version_group") or {}).get("name")
+        for m in raw_moves
+        for d in m.get("version_group_details") or []
+    }
+    return next((g for g in (MOVE_VERSION_GROUP, *LATER_MOVE_VERSION_GROUPS) if g in present), None)
 
 
 @dataclass(frozen=True)
@@ -89,11 +110,15 @@ class EvoNode:
             out.extend(child.all_ids)
         return out
 
-    def keeping_animated(self) -> "EvoNode | None":
-        """Drop species with no animated sprite, and everything below them."""
-        if not has_animated_sprite(self.species_id):
+    def children_for(self, gender: str | None) -> list[EvoNode]:
+        """Branches an individual of `gender` can take (None = not rolled yet: all)."""
+        return [c for c in self.children if gender_allows(gender, [c.species_id])]
+
+    def keeping_supported(self, max_id: int = SUPPORTED_SPECIES_MAX) -> EvoNode | None:
+        """Drop species past `max_id` (or unsupported), and everything below them."""
+        if not 1 <= self.species_id <= min(max_id, SUPPORTED_SPECIES_MAX):
             return None
-        kept = [c for c in (child.keeping_animated() for child in self.children) if c]
+        kept = [c for c in (child.keeping_supported(max_id) for child in self.children) if c]
         return EvoNode(self.species_id, kept)
 
     def to_dict(self) -> dict[str, Any]:
@@ -116,6 +141,11 @@ class EvoLine:
 
     def display_name(self, species_id: int, lang: str = "en") -> str:
         return resolve_name(self.names.get(species_id) or {}, lang, species_id)
+
+    def capped(self, max_id: int) -> EvoLine:
+        """Without evolutions past `max_id`, so an unselected generation's forms stay out."""
+        tree = self.tree.keeping_supported(max_id) or EvoNode(self.base_id)
+        return EvoLine(self.base_id, tree, self.rarity, self.names)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -181,14 +211,21 @@ class PokeAPIClient:
             raw = json.loads(self._line_cache_file.read_text())
         except (OSError, json.JSONDecodeError, ValueError):
             return
-        for key, value in (raw or {}).items():
+        # Trees cached under another species bound were pruned differently (649 dropped
+        # Sylveon from Eevee's line), so they are fetched again.
+        if not isinstance(raw, dict) or raw.get("supported_max") != SUPPORTED_SPECIES_MAX:
+            return
+        for key, value in (raw.get("lines") or {}).items():
             try:
                 self._lines[int(key)] = EvoLine.from_dict(value)
             except (KeyError, TypeError, ValueError):
                 continue
 
     def _save_line_cache(self) -> None:
-        payload = {str(k): v.to_dict() for k, v in self._lines.items()}
+        payload = {
+            "supported_max": SUPPORTED_SPECIES_MAX,
+            "lines": {str(k): v.to_dict() for k, v in self._lines.items()},
+        }
         _atomic_write_json(self._line_cache_file, payload)
 
     # -- species / chains --------------------------------------------------
@@ -224,11 +261,10 @@ class PokeAPIClient:
             raise ValueError(f"species {base_species_id} has no evolution chain URL")
 
         chain = await self._get_json(chain_url)
-        tree = self._node(chain.get("chain") or {})
-        animated = tree.keeping_animated()
-        if animated is None:
-            raise ValueError(f"species {base_species_id} has no animated sprite")
-        tree = animated
+        supported = self._node(chain.get("chain") or {}).keeping_supported()
+        if supported is None:
+            raise ValueError(f"species {base_species_id} is outside the supported range")
+        tree = supported
 
         rarity = Rarity.classify(
             int(base.get("capture_rate") or 255),
@@ -330,7 +366,7 @@ class PokeAPIClient:
     # -- hatch candidate index ---------------------------------------------
 
     async def base_species_index(self) -> list[BaseSpecies]:
-        """Every gen 1-5 evolution-line start, with its capture rate.
+        """Every gen 1-9 evolution-line start, with its capture rate.
 
         Memory cache, then a 30-day disk snapshot, then GraphQL. If GraphQL is down
         and there is no snapshot, a stale snapshot still wins, and a REST rebuild is
@@ -354,13 +390,7 @@ class PokeAPIClient:
             try:
                 entries = await self._fetch_index_graphql()
                 self._base_index = entries
-                _atomic_write_json(
-                    self._base_index_file,
-                    {
-                        "fetched_at": time.time(),
-                        "entries": [{"id": e.id, "capture_rate": e.capture_rate} for e in entries],
-                    },
-                )
+                _write_index_snapshot(self._base_index_file, entries)
                 return entries
             except Exception as exc:  # noqa: BLE001 - any failure falls back
                 if disk is not None and disk[1]:
@@ -378,7 +408,7 @@ class PokeAPIClient:
         # the normal hatch pool.
         query = (
             "{ pokemonspecies(where: {evolves_from_species_id: {_is_null: true}, "
-            f"id: {{_lte: {ANIMATED_SPECIES_MAX}, _neq: {DITTO_SPECIES_ID}}}}}, "
+            f"id: {{_lte: {SUPPORTED_SPECIES_MAX}, _neq: {DITTO_SPECIES_ID}}}}}, "
             "order_by: {id: asc}) { id capture_rate } }"
         )
         client = await self.http()
@@ -412,20 +442,14 @@ class PokeAPIClient:
                     return
                 found.append(BaseSpecies(species_id, int(sp.get("capture_rate") or 255)))
 
-        await asyncio.gather(*(one(i) for i in range(1, ANIMATED_SPECIES_MAX + 1)))
+        await asyncio.gather(*(one(i) for i in range(1, SUPPORTED_SPECIES_MAX + 1)))
         if not found:
             log.warning("base index: REST rebuild produced nothing")
             return
 
         found.sort(key=lambda e: e.id)
         self._base_index = found
-        _atomic_write_json(
-            self._base_index_file,
-            {
-                "fetched_at": time.time(),
-                "entries": [{"id": e.id, "capture_rate": e.capture_rate} for e in found],
-            },
-        )
+        _write_index_snapshot(self._base_index_file, found)
         log.info("base index: REST rebuild complete (%d entries)", len(found))
 
     async def base_species(self, species_id: int) -> BaseSpecies | None:
@@ -449,12 +473,26 @@ def _read_index_snapshot(path: Path) -> tuple[float, list[BaseSpecies]] | None:
         raw = json.loads(path.read_text())
     except (OSError, json.JSONDecodeError, ValueError):
         return None
+    # A snapshot taken under another species bound (649 before Gen 6–9) is refetched once.
+    if not isinstance(raw, dict) or raw.get("supported_max") != SUPPORTED_SPECIES_MAX:
+        return None
     entries = [
         BaseSpecies(int(e["id"]), int(e["capture_rate"]))
         for e in (raw.get("entries") or [])
         if "id" in e and "capture_rate" in e
     ]
     return float(raw.get("fetched_at") or 0.0), entries
+
+
+def _write_index_snapshot(path: Path, entries: list[BaseSpecies]) -> None:
+    _atomic_write_json(
+        path,
+        {
+            "fetched_at": time.time(),
+            "supported_max": SUPPORTED_SPECIES_MAX,
+            "entries": [{"id": e.id, "capture_rate": e.capture_rate} for e in entries],
+        },
+    )
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -490,14 +528,16 @@ def parse_details(species_id: int, raw: dict[str, Any], gender_rate: int) -> Pok
         key=lambda a: a.slot,
     )
     moves: list[MoveInfo] = []
-    for m in raw.get("moves") or []:
+    raw_moves = raw.get("moves") or []
+    group = _move_version_group(raw_moves)
+    for m in raw_moves:
         methods = [
             LearnMethod(
                 method=(d.get("move_learn_method") or {}).get("name") or "",
                 level=int(d.get("level_learned_at") or 0),
             )
             for d in m.get("version_group_details") or []
-            if (d.get("version_group") or {}).get("name") == MOVE_VERSION_GROUP
+            if (d.get("version_group") or {}).get("name") == group
         ]
         if methods:
             name = (m.get("move") or {}).get("name") or ""

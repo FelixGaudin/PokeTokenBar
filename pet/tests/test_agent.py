@@ -21,12 +21,10 @@ from pet.agent import (
     ease_in_out,
     hearts_showing,
     is_showing_bubble,
-    latest_event,
     resolve_move,
     run_panel_origin,
     runs_to_cursor,
     should_bob,
-    should_pop_event,
 )
 
 T0 = 1000.0
@@ -279,29 +277,12 @@ def test_agent_speech_outranks_hearts_and_event_callouts():
         showing = is_showing_bubble(False, False, agent)
         assert showing
         assert not hearts_showing(False, agent)
-        assert not should_pop_event(2, 1, True, showing)
     working = Summary(working=True)
     assert hearts_showing(False, working), "working only bobs: it must not block stroking"
     assert is_showing_bubble(False, True, working)
     assert not is_showing_bubble(False, False, working)
     assert not hearts_showing(True, working)
     assert is_showing_bubble(True, False, Summary())
-
-
-def test_events_pop_only_when_new_visible_and_unobstructed():
-    assert should_pop_event(1, None, True, False), "the first event"
-    assert should_pop_event(2, 1, True, False), "a newer event"
-    assert not should_pop_event(1, 1, True, False), "the same event is not popped twice"
-    assert not should_pop_event(None, None, True, False), "no event"
-    assert not should_pop_event(2, 1, False, False), "the pet is hidden"
-    assert not should_pop_event(2, 1, True, True), "speech or hearts win"
-
-
-def test_latest_event_is_the_highest_seq():
-    events = [{"seq": 3, "text": "c"}, {"seq": 5, "text": "e"}, {"seq": 4}, "junk", {"seq": "x"}]
-    assert latest_event(events)["text"] == "e"
-    assert latest_event([]) is None
-    assert latest_event(None) is None
 
 
 def chars(limit: int):

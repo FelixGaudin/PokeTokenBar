@@ -648,6 +648,13 @@
   margin-top: 0;
 }
 
+/* The Home card's evolution line, without its separator from the card above. */
+.chain.pd__chain {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+
 .pd__pairs {
   display: flex;
   flex-wrap: wrap;

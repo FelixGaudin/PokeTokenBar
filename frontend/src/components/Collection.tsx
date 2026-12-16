@@ -118,6 +118,7 @@ export function Collection({
     </div>
   );
 
+  const dexIds = new Set(collection.pokedex.map((s) => s.species_id));
   const opened = openId === null ? null : collection.pokedex.find((s) => s.species_id === openId);
   if (opened) {
     return (
@@ -127,6 +128,7 @@ export function Collection({
           key={opened.species_id}
           species={opened}
           entries={collection.catch_log}
+          dexIds={dexIds}
           language={lang}
           onBack={() => {
             // Land on the grid page that shows this species, also when it was opened from Home.
@@ -137,6 +139,7 @@ export function Collection({
             }
             onOpen(null);
           }}
+          onOpen={onOpen}
         />
       </div>
     );
@@ -331,7 +334,6 @@ export function Collection({
   }
 
   const log = sortEntries(filterEntries(collection.catch_log, filters), logSort, lang);
-  const dexIds = new Set(collection.pokedex.map((s) => s.species_id));
   return (
     <div className="stack">
       <Panel>

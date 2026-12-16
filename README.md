@@ -6,7 +6,9 @@ Pokémon, evolves it through its real evolution tree, and graduates it into a pe
 Pokédex — while giving you precise numbers on what you actually spent.
 
 Runs in Docker on any platform. Nothing leaves your machine except PokéAPI lookups,
-sprite downloads, and (optionally) the official limits call.
+sprite downloads, (optionally) the official limits call and the daily Claude price
+catalog download, and — only if you battle — the
+simulator download and the battle itself with the friend you challenge.
 
 ```
 ┌─ Home ────────────────────────────────────────────────┐
@@ -99,6 +101,15 @@ second row.
 | `claude-haiku-4-5`                             |    $1 |     $5 |       $1.25 |      $0.10 |
 | `claude-fable-5`                               |   $10 |    $50 |      $12.50 |      $1.00 |
 | `claude-fable-5-1`                             |   $10 |    $50 |      $12.50 |      $0.25 |
+
+A model the table doesn't list yet is priced from the public [models.dev](https://models.dev)
+catalog: its `anthropic` section, exact ids only. The order is Claude Code's own ledger, then
+the table, then the catalog. Table rows always win, and a catalog row that disagrees with
+the table is logged as a warning. The catalog is fetched after a usage pass at most once a
+day (an hour after a failure), and the last good copy is kept in
+`data/cache/model-prices.json`. The request sends no usage, model names or credentials. A
+failed or invalid download keeps the prices in use. Set `PTB_PRICE_CATALOG_ENABLED=0` to
+skip the request, and costs then come from the table alone.
 
 There is no family fallback: an unknown model id has no price rather than borrowing a
 guess. Its cost reads **Unavailable** (logged once per model so a missing row gets
@@ -205,6 +216,10 @@ more than earlier ones.
   Caterpie (255) is 85× likelier than Mewtwo (3); the legendary group lands near 0.8%. A
   base whose finals you've already collected is weighted at half, nudging toward new
   species without closing off shiny hunting.
+- **Hatch generations.** Eggs hatch from any Gen 1–5 line by default. Settings → **Hatch
+  generations** narrows the pool or opts into Gen 6–9, which use still sprites. A line
+  belongs to its first species' generation, and an evolution from a later generation
+  (Sylveon, Annihilape…) only appears once that generation is on.
 - **Shiny** is 1/64 at hatch, 1/48 with the Shiny Charm. Decided once and kept through
   every evolution.
 - **Nature** is one of 25, rolled at hatch, cosmetic, re-rollable with a Mint.
@@ -212,15 +227,22 @@ more than earlier ones.
   looks ordinary (shininess included) until its first evolution threshold, where it drops
   the disguise instead of evolving.
 - **Branches** (Eevee, Tyrogue…) pick one route at hatch and stick to it, preferring a
-  branch that still leads to a final form you don't have.
+  branch that still leads to a final form you don't have. Gender-locked evolutions follow
+  the games: only a male Kirlia becomes Gallade, only a female Combee evolves (a male one
+  graduates as Combee).
 - **Rare Candy** is granted free when you fill a limit window — 1 for a session window, 5
   for a weekly one. Edge-triggered, so it pays once per crossing and re-arms when the
   window drops below 100% or its reset time changes. The Bag feeds several at once, with a
   preview of what that does (evolve, carry-over, graduate, leftover XP).
-- **Repeat hatches** of a line you have already graduated grow **2×** as fast.
+- **Repeat hatches** of a line you have already graduated grow **2×** as fast. After five
+  of them in a row, the next egg comes from a line you haven't graduated yet whenever one is
+  available — still weighted by capture rate, so legendaries stay rare.
 - **Individuals.** Every Pokémon gets persistent IVs, gender, ability, level (5 at hatch, 100
   at graduation) and its last four level-up moves. Click a Pokédex cell for its detail page:
-  actual stats, species data and the complete move list, from PokéAPI.
+  actual stats, species data and the complete move list, from PokéAPI. Its **Evolution**
+  card shows the line the individual went through (the one being raised shows the Home
+  card's line); a page where no individual ends, such as Ivysaur's once it became Venusaur,
+  shows a recorded line through that species. Click another stage to open its page.
 - **Forms.** Species with alternate forms that all have an animated Black/White sprite
   (Unown's 28 letters, Castform, Deoxys, Burmy/Wormadam, Cherrim, Shellos/Gastrodon, Rotom,
   Giratina, Shaymin, Arceus, Basculin, Darmanitan, Deerling/Sawsbuck, the forces of nature,
@@ -229,19 +251,38 @@ more than earlier ones.
   Darmanitan, and a species without it shows its default (a Sandy Burmy becomes Mothim).
   The Pokédex counts forms per species (`3/4`) and the detail page lists them all. Types,
   stats and moves stay the default form's.
+- **Gigantamax.** Eggs of the 13 Gen 1–5 lines with a Gigantamax form (Venusaur, Charizard,
+  Blastoise, Butterfree, Pikachu, Meowth, Machamp, Gengar, Kingler, Lapras, Eevee, Snorlax,
+  Garbodor) have a 1 in 8 chance to carry the Gigantamax Factor, 1 in 16 once you own that
+  Gigantamax appearance. Only the species that has the form shows it: a Gigantamax
+  Charmander looks as usual until it becomes Charizard, and Pichu eggs carry it for Pikachu.
+  Its animation comes from Pokémon Showdown, since Black/White has none.
 - **Difficulty.** Settings has two multipliers, 10%–200%: growth (egg and stage
   thresholds) and shop prices. Changing growth keeps the fraction you have earned and never
   evolves or hatches on the spot. It is a preference, not part of the save.
 
-- **Regional Pokédex.** The Pokédex filters by Kanto, Johto, Hoenn, Sinnoh or Unova and
-  counts what you own of each (forms count once). Completing a region, its shiny set, all
-  28 Unown forms or the national dex of 649 earns a cosmetic badge, announced once per
-  save. Old completions are not announced again after an update or an import.
+- **Regional Pokédex.** The Pokédex filters by Kanto, Johto, Hoenn, Sinnoh or Unova (plus
+  each later region you opt into) and counts what you own of each (forms count once).
+  Completing a region, its shiny set, all 28 Unown forms or the national collection (649
+  species, extended through the newest generation you opt into) earns a cosmetic badge,
+  announced once per save. Old completions are not announced again after an update or an
+  import.
 - **Prayers.** Click the egg on the floating pet to pray over it. Prayers are counted, carry
   over to the Pokémon and its Pokédex entry ("Born after 31 prayers"), and never change
   any roll.
 - **Sulking.** After three hours without token usage, a hatched Pokémon turns its back on
   you until you get back to work. Settings → Display can show the back view all the time.
+- **Celebrations.** Hatching, evolving, graduating, a Ditto reveal and releasing a Pokémon
+  for a shop egg each play a short pixel-art sequence over the Home card: the egg wobbles
+  and cracks (longer, brighter and noisier the rarer it is), an evolution alternates the
+  old and new silhouettes, a graduation pulls the Pokémon into a Poké Ball, a release
+  waves goodbye. Every open page plays each new event once, in order, while the Home card
+  is on screen; a page opened after the event has left the feed (2 minutes) skips it.
+  Nothing is spoiled: until the reveal the card, the top-bar sprite and the floating pet
+  keep the old look and hide the name, and a toast elsewhere only teases ("🥚 The egg is
+  moving!"). Synthesized chiptune sounds play along unless Settings → Display turns them
+  off; browsers stay silent until you have clicked or typed on the page. Reduced motion
+  (`prefers-reduced-motion`) gets short cross-fades instead.
 
 ### Shop
 
@@ -253,6 +294,7 @@ touches your growth meter or your usage stats.
 | Rare Candy | 500M | +100M growth. Deliberately smaller than the cheapest evolution, so one candy can never chain two stages. |
 | Mint | 100M | Re-rolls nature. |
 | Shiny Charm | 3B | Held. Shiny odds 1/64 → 1/48 on all future hatches. |
+| Regional Incense | 1B | Kanto, Johto, Hoenn, Sinnoh or Unova. Burned from the Bag, it makes 80% of the next hatch's odds come from that region. |
 | Egg | 1B | Releases your current Pokémon, starts a fresh egg. |
 | Fine Egg | 2.5B | Guarantees Uncommon or better. |
 | Prime Egg | 4B | Guarantees Rare or better (~10% Legendary). |
@@ -262,6 +304,61 @@ one off. A released Pokémon stays in the Pokédex (marked Released) but does no
 graduated: it keeps full hatch odds and earns no repeat boost. Sending off a shiny or a
 legendary asks twice. There's no legendary-only egg: that tier is decided by the
 `is_legendary` flag, which can't be expressed as a capture-rate floor.
+
+One incense burns at a time, over the egg or for the egg after your current Pokémon. It
+stacks with a graded egg and keeps capture-rate odds inside and outside the region. If no
+Pokémon from its region can hatch from an egg (a Prime Egg with nothing rare there, a repeat
+streak's guarantee, or the region switched off), that egg hatches normally and the incense
+keeps burning for the next one.
+
+### LAN battles
+
+The **Battle** tab fights another PokeTokenBar Web instance 3-vs-3 with Pokémon from your
+Pokédex, at their real levels, with their IVs, nature, gender, ability and moves (no EVs or
+items; forms are cosmetic). Released Pokémon and the one you are raising cannot battle.
+Battles are cosmetic: no rewards, and your save is never touched.
+
+The rules are the [Pokémon Showdown](https://github.com/smogon/pokemon-showdown) simulator
+with Gen 5 mechanics. Whoever is challenged hosts the battle and runs the only simulator;
+the challenger only sends its choices and shows what the host sends back. Move buttons show
+the type multiplier against the opponent on the field, hovering one shows its power,
+accuracy, priority and effect, and **Type matchups** lists what hits both Pokémon on the
+field for how much (type chart only, abilities are not counted). Chat shares the battle log.
+
+To battle a friend on your network:
+
+1. Both of you open **Battle**, pick up to three Pokémon (the first one leads) and a name,
+   then **Find opponents**. The first time, this downloads the simulator (about 4 MB, 13 MB
+   unpacked, see below), so it needs internet access once.
+2. One of you reads **Your address** in the lobby and gives it to the other. It is the
+   address your browser uses to reach the app, so open the page through your machine's LAN
+   address (`http://192.168.1.20:8420`, find it with `ip -4 addr` or
+   `ipconfig getifaddr en0`), or set `PTB_BATTLE_ADDRESS`. `localhost` is not shown, because
+   your friend cannot use it.
+3. The other types it into **Their address** (`192.168.1.20`, `192.168.1.20:8420` or a URL)
+   and challenges; the first one accepts.
+
+Both machines must reach each other's app port (`PTB_PORT`, 8420 by default; only the
+challenger needs to reach the host, really): allow it in your firewall if needed. Leave the
+tab open while you battle: when no page has looked at the battle for 2.5 minutes, the
+instance leaves the lobby or the battle, as if you had closed the window.
+
+**Security.** The two backends talk plain HTTP on the app's port, with no TLS or pairing:
+fine between friends on a home network, not across the internet. The host treats everything
+the challenger sends as untrusted: the team is clamped (level 1–100, IVs 0–31, three
+Pokémon, four known moves, short names), choices must be `move N` / `switch N` and are
+checked by the simulator, chat is capped at 200 characters and messages at 64 KiB. After
+the challenge, every message carries a random token the host issued. Keep in mind that the
+port Docker publishes serves the whole app, not only battles, to anyone who can reach it.
+
+**The simulator is downloaded, not bundled.** Like PokéAPI data, it is fetched on first use
+from `registry.npmjs.org` (`@pkmn/sim` 0.11.0 and the five packages it loads, all MIT),
+each archive checked against the SHA-512 npm publishes for it, and cached in
+`data/battle-engine-v1/`. A mismatch is refused. The image carries a pinned Node.js to run
+it, one process per battle, with Node's permission model limiting it to reading that cache.
+
+Not ported from the macOS app: finding players automatically (Bonjour, and the VPN subnet
+search). Neither works from inside Docker's bridge network, so you type the address.
 
 ## Backups
 
@@ -284,12 +381,15 @@ Every value has a working default.
 | `PTB_POLL_INTERVAL` | `60` | Seconds between log re-scans |
 | `PTB_LIMITS_ENABLED` | `1` | Official limits on/off |
 | `PTB_LIMITS_INTERVAL` | `300` | Seconds between limit fetches |
+| `PTB_PRICE_CATALOG_ENABLED` | `1` | Daily models.dev price download on/off |
 | `PTB_CLAUDE_DIR` | `~/.claude` | If your Claude config lives elsewhere |
 | `PTB_CLAUDE_ROOTS` | — | Comma-separated log roots (set by compose) |
 | `PTB_CLAUDE_ACCOUNTS_ROOT` | — | Folder searched for extra `.claude-*` account folders |
 | `PTB_CLAUDE_ACCOUNT_DIRS` | — | Extra account folders, `label=path`, comma-separated |
 | `PTB_DEFAULT_CLAUDE_JSON` | — | `~/.claude.json`, to name the default account offline |
 | `PTB_DATA_DIR` | `/data` | Save, preferences, snapshots + caches |
+| `PTB_BATTLE_ADDRESS` | — | Address shown to battle opponents, e.g. `192.168.1.20:8420` (comma-separated) |
+| `PTB_NODE` | `node` on `PATH` | Node.js (20 or later) that runs the battle simulator |
 
 ## How it fits together
 
@@ -302,6 +402,7 @@ whether or not the page is open. The browser just polls `/api/state` every 5 sec
 api.anthropic.com/api/oauth/usage ──► limits ────────────────┘         │
                                                                        ▼
 PokéAPI (species, chains) ─────────────────────────────► ./data/cache/
+models.dev (Claude prices) ────────────────────────────► ./data/cache/
 PokeAPI/sprites ───────────────────────────────────────► ./data/sprites/
 ```
 
@@ -316,7 +417,10 @@ against the last observation and banks only the growth. Consequences worth knowi
 
 Sprites are proxied and cached, so the browser only ever talks to this server — the page
 works offline once a sprite has been seen. Animated Gen-V art only exists up to national
-dex #649; beyond that it falls back to the static PNG automatically.
+dex #649; beyond that (Gen 6–9) it falls back to the static PNG automatically. The refresh loop also
+fetches the rest of the current Pokémon's planned evolution path into the cache ahead of
+time (front and back, animated and static, plus the shiny variants of a shiny), so an
+evolution sequence never waits on the network.
 
 Parsed log entries are cached per file, keyed on mtime and size. A file that only grew is
 read on from where the last scan stopped, so the active session is never re-parsed from the
@@ -330,17 +434,22 @@ start. A cold scan of 82 session files takes ~0.8s; warm scans are ~25ms.
 | `GET /api/health`                                                  | Log roots found, credential mounted, last refresh               |
 | `POST /api/refresh`                                                | Force a re-scan now                                             |
 | `POST /api/shop/item` · `/api/shop/egg`                            | Purchases                                                       |
-| `POST /api/bag/candy` (`{count}`) · `/api/bag/mint`                | Use an item                                                     |
+| `POST /api/bag/candy` (`{count}`) · `/api/bag/mint` · `/incense`   | Use an item                                                     |
 | `POST /api/companion/pray`                                         | Pray over the egg (the floating pet's click)                    |
 | `POST /api/agent?state=&label=&message=`                           | A coding agent's state, for the floating pet                    |
-| `GET /api/pokemon/{id}?form=`                                      | Detail page: stats, moves, individuals                          |
+| `GET /api/pokemon/{id}?form=`                                      | Detail page: stats, moves, individuals, evolution lines         |
 | `GET /api/recap?scope=week\|month\|year&offset=`                   | Usage recap                                                     |
 | `POST /api/settings/difficulty` · `/limit-display`                 | Preferences                                                     |
 | `POST /api/settings/trend-window` · `/activity-view`               | Activity row preferences                                        |
 | `POST /api/settings/growth-in-title` · `/back-view`                | Display preferences                                             |
+| `POST /api/settings/hatch-region` (`{region, enabled}`)            | Hatch generations                                               |
+| `POST /api/settings/celebration-sounds`                            | Sound effects for the celebration sequences                     |
 | `GET` / `POST /api/snapshots` · `POST /api/snapshots/{id}/restore` | Backups                                                         |
 | `GET` / `POST /api/save`                                           | Export / import your save                                       |
 | `GET /api/sprite/{id}?animated=&shiny=&form=&back=`                | Cached sprite proxy; 503 means retry later                      |
+| `GET /api/battle` · `/api/battle/roster`                           | Battle state (polled) · Pokémon that can battle                 |
+| `POST /api/battle/team` · `/challenge` · `/accept` · `/choose`     | Battle actions, also `cancel`, `decline`, `forfeit`, `say` …    |
+| `/api/battle/peer/*`                                               | Instance-to-instance protocol (another backend, untrusted)      |
 | `GET /docs`                                                        | Interactive OpenAPI schema                                      |
 
 Importing a save re-seeds the usage baseline from *this* machine's logs, so today's
